@@ -1,0 +1,10 @@
+[package]
+name = "microchat-sdk"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "microchat_sdk"
+
+[dependencies]
+microchat-api = { path = "../microchat-api" }

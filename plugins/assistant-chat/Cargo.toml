@@ -1,0 +1,11 @@
+[package]
+name = "microchat-plugin-assistant-chat"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "microchat_assistant_chat"
+crate-type = ["cdylib"]
+
+[dependencies]
+microchat-sdk = { path = "../../crates/microchat-sdk" }

@@ -1,0 +1,14 @@
+[package]
+name = "microchat-host"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "microchat_host"
+
+[[bin]]
+name = "microchat"
+path = "src/bin/microchat.rs"
+
+[dependencies]
+microchat-api = { path = "../microchat-api" }

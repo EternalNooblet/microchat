@@ -1,0 +1,11 @@
+[package]
+name = "fixture-permission-denied"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "fixture_permission_denied"
+crate-type = ["cdylib"]
+
+[dependencies]
+microchat-sdk = { path = "../../crates/microchat-sdk" }

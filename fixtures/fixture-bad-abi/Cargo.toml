@@ -1,0 +1,11 @@
+[package]
+name = "fixture-bad-abi"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "fixture_bad_abi"
+crate-type = ["cdylib"]
+
+[dependencies]
+microchat-sdk = { path = "../../crates/microchat-sdk" }

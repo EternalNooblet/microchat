@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/microchat-api",
+    "crates/microchat-sdk",
+    "crates/microchat-host",
+    "plugins/echo-chat",
+    "plugins/assistant-chat",
+    "fixtures/fixture-echo-v1",
+    "fixtures/fixture-echo-v2",
+    "fixtures/fixture-panic-invoke",
+    "fixtures/fixture-panic-init",
+    "fixtures/fixture-bad-abi",
+    "fixtures/fixture-no-metadata",
+    "fixtures/fixture-permission-denied",
+]
+
+[profile.release]
+opt-level = 3
+lto = false

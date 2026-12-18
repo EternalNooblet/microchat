@@ -1,0 +1,11 @@
+[package]
+name = "fixture-panic-invoke"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "fixture_panic_invoke"
+crate-type = ["cdylib"]
+
+[dependencies]
+microchat-sdk = { path = "../../crates/microchat-sdk" }

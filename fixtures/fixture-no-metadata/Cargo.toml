@@ -1,0 +1,10 @@
+[package]
+name = "fixture-no-metadata"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "fixture_no_metadata"
+crate-type = ["cdylib"]
+
+[dependencies]

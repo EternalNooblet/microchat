@@ -1,0 +1,11 @@
+[package]
+name = "fixture-echo-v2"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "fixture_echo_v2"
+crate-type = ["cdylib"]
+
+[dependencies]
+microchat-sdk = { path = "../../crates/microchat-sdk" }
