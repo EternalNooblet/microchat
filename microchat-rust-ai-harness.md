@@ -1,7 +1,7 @@
 # Microchat Rust AI Harness — Architecture Plan
 
 Date: 2026-12-18
-Status: Architecture decided through plugin execution model; feature list still needed before implementation.
+Status: Core architecture, plugin lifecycle, host runtime capabilities, and session routing implemented and verified. Remaining open work: complete initial feature list, plugin-owned chat UI/providers/tools, and production model/HTTP backends.
 
 ## Goal
 
@@ -59,7 +59,7 @@ The host-owned consent menu and plugin manager cannot be plugins. Otherwise an u
 
 ### Adding a plugin
 
-1. The host detects a new native library in the plugins directory.
+1. The host detects a new native library in the plugins directory via startup/manual scans and a background directory watcher.
 2. It waits until the file is complete and stable, reads the bytes into a snapshot, and computes a content hash.
 3. It reads embedded plugin metadata and declared capabilities without executing plugin code.
 4. The host shows name, version, requested capabilities, and hash in its consent menu, with **Accept** and **Deny** actions.
@@ -93,7 +93,7 @@ The plugin file embeds its identity, version, and capability declaration. Approv
 - Re-adding a deleted or changed file does not auto-start it. It remains disabled until enabled through the menu; unapproved content still needs consent.
 - Host filesystem events caused by host-initiated deletion are ignored.
 
-All approval and disabled state is stored in host data, keeping plugins single-file.
+All approval/denial decisions and enabled/disabled state are stored in host data (`state.tsv`), keeping plugins single-file.
 
 ## Planned repository shape
 
@@ -103,17 +103,17 @@ All approval and disabled state is stored in host data, keeping plugins single-f
 - **Plugin crates:** feature implementations built as native libraries into the plugins directory.
 - **Sample plugin and test fixtures:** prove loading, consent, unloading, update, deletion, panic, and built-in validation paths.
 
-Exact crate names, async runtime, and loader dependency are chosen once the feature list and ABI are defined.
+Workspace crate names, dependency choices, standard-library threading/loader approach, and ABI v1 are fixed in the current implementation (see README).
 
 ## Open items
 
-1. Collect the complete initial feature list.
-2. Group features by capability type and identify shared kernel primitives.
-3. Define the smallest capability contracts and message/session data model.
-4. Define the C ABI and plugin metadata format.
-5. Decide how asynchronous host capabilities and cancellation cross the boundary safely.
-6. Choose concrete dependencies and workspace layout.
-7. Implement and verify the plugin lifecycle and consent rules before feature plugins.
+1. **Open:** Collect the complete initial feature list (two sample chat plugins exist).
+2. **Baseline done:** Group features by capability type and identify shared kernel primitives (capability/permission bitmasks in `microchat-api`).
+3. **Baseline done:** Define the smallest capability contracts and message/session data model (`chat.message`, permission-gated host capabilities, shared `Message`/`Session` types, host session routing).
+4. **Done:** Define the C ABI and plugin metadata format (ABI v1 and embedded metadata record).
+5. **Done:** Decide how asynchronous host capabilities and cancellation cross the boundary safely (handle-based start/poll/cancel with cooperative cancellation).
+6. **Done:** Choose concrete dependencies and workspace layout (standard-library-first workspace described in README).
+7. **Done:** Implement and verify the plugin lifecycle and consent rules before feature plugins (verified by lifecycle tests).
 
 ## Ruled out
 

@@ -13,9 +13,12 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+static STORAGE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 use crate::sha256::sha256_hex;
 use crate::state::hex_encode;
@@ -162,7 +165,7 @@ impl DefaultHostRuntime {
         Self::check_cancel(cancel)?;
         let mut stream = TcpStream::connect_timeout(&socket_addr, Duration::from_secs(5))
             .map_err(|e| RuntimeError::Io(format!("connect {addr}: {e}")))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
@@ -172,11 +175,35 @@ impl DefaultHostRuntime {
             .write_all(request.as_bytes())
             .and_then(|_| stream.write_all(body))
             .map_err(|e| RuntimeError::Io(format!("write request: {e}")))?;
+        const MAX_HTTP_RESPONSE: usize = 4 * 1024 * 1024;
         let mut raw = Vec::new();
-        (&mut stream)
-            .take(4 * 1024 * 1024)
-            .read_to_end(&mut raw)
-            .map_err(|e| RuntimeError::Io(format!("read response: {e}")))?;
+        let mut buf = [0u8; 8192];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            Self::check_cancel(cancel)?;
+            if raw.len() >= MAX_HTTP_RESPONSE {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(RuntimeError::Io("HTTP response timed out".into()));
+            }
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = MAX_HTTP_RESPONSE - raw.len();
+                    raw.extend_from_slice(&buf[..n.min(remaining)]);
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    if Instant::now() >= deadline {
+                        return Err(RuntimeError::Io("HTTP response timed out".into()));
+                    }
+                }
+                Err(e) => return Err(RuntimeError::Io(format!("read response: {e}"))),
+            }
+        }
         Self::check_cancel(cancel)?;
         let split = raw
             .windows(4)
@@ -272,23 +299,68 @@ impl DefaultHostRuntime {
         let command =
             Self::utf8_part(&parts, 0, "command").map_err(RuntimeError::InvalidArgument)?;
         Self::check_cancel(cancel)?;
-        let output = Command::new("sh")
+        let mut child = Command::new("sh")
             .arg("-c")
             .arg(&command)
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| RuntimeError::Io(format!("spawn terminal command: {e}")))?;
-        Self::check_cancel(cancel)?;
-        if output.status.success() {
-            Ok(output.stdout)
+        let stdout = child.stdout.take().map(|mut out| {
+            thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = out.read_to_end(&mut bytes);
+                bytes
+            })
+        });
+        let stderr = child.stderr.take().map(|mut err| {
+            thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = err.read_to_end(&mut bytes);
+                bytes
+            })
+        });
+        let status = loop {
+            if cancel.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(handle) = stdout {
+                    let _ = handle.join();
+                }
+                if let Some(handle) = stderr {
+                    let _ = handle.join();
+                }
+                return Err(RuntimeError::Cancelled);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => thread::sleep(Duration::from_millis(5)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(handle) = stdout {
+                        let _ = handle.join();
+                    }
+                    if let Some(handle) = stderr {
+                        let _ = handle.join();
+                    }
+                    return Err(RuntimeError::Io(format!("wait terminal command: {e}")));
+                }
+            }
+        };
+        let output = stdout
+            .map(|handle| handle.join().unwrap_or_default())
+            .unwrap_or_default();
+        let errors = stderr
+            .map(|handle| handle.join().unwrap_or_default())
+            .unwrap_or_default();
+        if status.success() {
+            Ok(output)
         } else {
-            let code = output
-                .status
-                .code()
-                .or_else(|| output.status.signal())
-                .unwrap_or(-1);
+            let code = status.code().or_else(|| status.signal()).unwrap_or(-1);
             Err(RuntimeError::Io(format!(
                 "command failed ({code}): {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                String::from_utf8_lossy(&errors).trim()
             )))
         }
     }
@@ -371,11 +443,18 @@ impl DefaultHostRuntime {
                     .ok_or_else(|| RuntimeError::InvalidArgument("set requires value part".into()))?;
                 fs::create_dir_all(&root)
                     .map_err(|e| RuntimeError::Io(format!("create storage root: {e}")))?;
-                let tmp = root.join(format!("{}.tmp", sha256_hex(key.as_bytes())));
+                let tmp = root.join(format!(
+                    "{}.{}.{}.tmp",
+                    sha256_hex(key.as_bytes()),
+                    std::process::id(),
+                    STORAGE_TMP_COUNTER.fetch_add(1, Ordering::SeqCst)
+                ));
                 fs::write(&tmp, value)
                     .map_err(|e| RuntimeError::Io(format!("write storage: {e}")))?;
-                fs::rename(&tmp, &file)
-                    .map_err(|e| RuntimeError::Io(format!("commit storage: {e}")))?;
+                if let Err(e) = fs::rename(&tmp, &file) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(RuntimeError::Io(format!("commit storage: {e}")));
+                }
                 Ok(Vec::new())
             }
             "delete" => match fs::remove_file(&file) {
@@ -420,5 +499,132 @@ impl HostRuntime for DefaultHostRuntime {
             return Err(RuntimeError::Cancelled);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn test_dir(name: &str) -> PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(format!("{name}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn model_and_cancellation() {
+        let cancel = AtomicBool::new(false);
+        let prompt = encode_parts(&[b"prompt"]);
+        assert_eq!(
+            DefaultHostRuntime::model(&prompt, &cancel).unwrap(),
+            b"[model:default] prompt"
+        );
+        let named = encode_parts(&[b"custom", b"hello"]);
+        assert_eq!(
+            DefaultHostRuntime::model(&named, &cancel).unwrap(),
+            b"[model:custom] hello"
+        );
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(
+            DefaultHostRuntime::model(&prompt, &cancel),
+            Err(RuntimeError::Cancelled)
+        );
+    }
+
+    #[test]
+    fn filesystem_storage_and_secrets_are_scoped() {
+        let dir = test_dir("runtime_scoped");
+        let cancel = AtomicBool::new(false);
+        let write = encode_parts(&[b"write", b"dir/file.txt", b"data"]);
+        DefaultHostRuntime::filesystem(&write, "plugin.one", &dir, &cancel).unwrap();
+        let read = encode_parts(&[b"read", b"dir/file.txt"]);
+        assert_eq!(
+            DefaultHostRuntime::filesystem(&read, "plugin.one", &dir, &cancel).unwrap(),
+            b"data"
+        );
+        let escape = encode_parts(&[b"read", b"../escape"]);
+        assert!(matches!(
+            DefaultHostRuntime::filesystem(&escape, "plugin.one", &dir, &cancel),
+            Err(RuntimeError::InvalidArgument(_))
+        ));
+        let delete = encode_parts(&[b"delete", b"dir/file.txt"]);
+        DefaultHostRuntime::filesystem(&delete, "plugin.one", &dir, &cancel).unwrap();
+
+        let set = encode_parts(&[b"set", b"key", b"value"]);
+        DefaultHostRuntime::storage(&set, "plugin.one", &dir, &cancel).unwrap();
+        let get = encode_parts(&[b"get", b"key"]);
+        let encoded = DefaultHostRuntime::storage(&get, "plugin.one", &dir, &cancel).unwrap();
+        assert_eq!(decode_parts(&encoded).unwrap()[0], b"value");
+        let del = encode_parts(&[b"delete", b"key"]);
+        DefaultHostRuntime::storage(&del, "plugin.one", &dir, &cancel).unwrap();
+        assert!(matches!(
+            DefaultHostRuntime::storage(&get, "plugin.one", &dir, &cancel),
+            Err(RuntimeError::NotFound(_))
+        ));
+
+        let key = format!("microchat_runtime_test_{}", std::process::id());
+        fs::write(dir.join("secrets"), format!("{key} = abc123\n")).unwrap();
+        let get_secret = encode_parts(&[key.as_bytes()]);
+        assert_eq!(
+            DefaultHostRuntime::secrets(&get_secret, &dir, &cancel).unwrap(),
+            b"abc123"
+        );
+        let missing = encode_parts(&[b"missing_secret"]);
+        assert!(matches!(
+            DefaultHostRuntime::secrets(&missing, &dir, &cancel),
+            Err(RuntimeError::NotFound(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_reports_output_and_failure() {
+        let cancel = AtomicBool::new(false);
+        let ok = encode_parts(&[b"printf hello"]);
+        assert_eq!(DefaultHostRuntime::terminal(&ok, &cancel).unwrap(), b"hello");
+        let fail = encode_parts(&[b"echo oops >&2; exit 3"]);
+        let err = DefaultHostRuntime::terminal(&fail, &cancel).unwrap_err();
+        match err {
+            RuntimeError::Io(message) => {
+                assert!(message.contains("3"));
+                assert!(message.contains("oops"));
+            }
+            other => panic!("expected io error, got {other:?}"),
+        }
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            DefaultHostRuntime::terminal(&ok, &cancelled),
+            Err(RuntimeError::Cancelled)
+        );
+    }
+
+    #[test]
+    fn http_get_round_trip() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .unwrap();
+        });
+        let cancel = AtomicBool::new(false);
+        let url = format!("http://{addr}/test");
+        let payload = encode_parts(&[b"GET", url.as_bytes()]);
+        let response = DefaultHostRuntime::http(&payload, &cancel).unwrap();
+        assert_eq!(response, b"ok");
+        server.join().unwrap();
     }
 }

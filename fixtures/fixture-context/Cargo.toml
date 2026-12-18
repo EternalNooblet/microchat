@@ -1,0 +1,11 @@
+[package]
+name = "fixture-context"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "fixture_context"
+crate-type = ["cdylib"]
+
+[dependencies]
+microchat-sdk = { path = "../../crates/microchat-sdk" }

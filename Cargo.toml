@@ -11,6 +11,7 @@ members = [
     "fixtures/fixture-panic-invoke",
     "fixtures/fixture-panic-init",
     "fixtures/fixture-bad-abi",
+    "fixtures/fixture-context",
     "fixtures/fixture-no-metadata",
     "fixtures/fixture-permission-denied",
 ]

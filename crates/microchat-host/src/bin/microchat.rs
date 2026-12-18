@@ -5,7 +5,29 @@ use microchat_host::{
 };
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+
+fn print_event(event: &FsEvent) {
+    match event {
+        FsEvent::Added { path, hash } => {
+            println!("detected plugin {} (hash {})", path.display(), hash);
+        }
+        FsEvent::Changed {
+            path,
+            old_hash,
+            new_hash,
+        } => println!(
+            "plugin {} changed ({} -> {})",
+            path.display(),
+            old_hash,
+            new_hash
+        ),
+        FsEvent::Removed { path } => {
+            println!("plugin file removed: {}", path.display());
+        }
+    }
+}
 
 fn usage() {
     println!(
@@ -194,6 +216,7 @@ fn manage_plugins(manager: &Manager, reader: &mut impl BufRead) -> io::Result<()
 
 fn chat(manager: &Manager, reader: &mut impl BufRead) -> io::Result<()> {
     println!("Chat mode (type '/quit' to return to the menu)");
+    let session_id = manager.create_session("cli chat");
     loop {
         let Some(line) = prompt(reader, "chat> ")? else {
             return Ok(());
@@ -204,7 +227,13 @@ fn chat(manager: &Manager, reader: &mut impl BufRead) -> io::Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let results = manager.chat_send(&line);
+        let results = match manager.send_session_message(session_id, &line) {
+            Ok(results) => results,
+            Err(e) => {
+                println!("chat failed: {e}");
+                continue;
+            }
+        };
         if results.is_empty() {
             println!("(no enabled chat plugin)");
             continue;
@@ -260,7 +289,7 @@ fn main() {
     }
     let config = ManagerConfig::new(plugins_dir, data_dir).with_stable_interval(Duration::from_millis(60));
     let manager = match Manager::new(config) {
-        Ok(m) => m,
+        Ok(m) => Arc::new(m),
         Err(e) => {
             eprintln!("failed to start host: {e}");
             std::process::exit(1);
@@ -268,29 +297,19 @@ fn main() {
     };
     match manager.scan() {
         Ok(events) => {
-            for event in events {
-                match event {
-                    FsEvent::Added { path, hash } => {
-                        println!("detected plugin {} (hash {})", path.display(), hash);
-                    }
-                    FsEvent::Changed {
-                        path,
-                        old_hash,
-                        new_hash,
-                    } => println!(
-                        "plugin {} changed ({} -> {})",
-                        path.display(),
-                        old_hash,
-                        new_hash
-                    ),
-                    FsEvent::Removed { path } => {
-                        println!("plugin file removed: {}", path.display());
-                    }
-                }
+            for event in &events {
+                print_event(event);
             }
         }
         Err(e) => eprintln!("initial scan failed: {e}"),
     }
+    let _watcher = match manager.watch(Duration::from_millis(500), |event| print_event(&event)) {
+        Ok(watcher) => Some(watcher),
+        Err(e) => {
+            eprintln!("failed to start plugin watcher: {e}");
+            None
+        }
+    };
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     loop {

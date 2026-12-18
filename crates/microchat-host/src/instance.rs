@@ -476,8 +476,8 @@ impl PluginInstance {
             &mut raw_instance,
         );
         if status != STATUS_OK || raw_instance.is_null() {
-            drop(host_context);
             drop(library);
+            drop(host_context);
             return Err(format!(
                 "plugin create failed: {}",
                 status_name(status)

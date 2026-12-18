@@ -1,15 +1,17 @@
 use microchat_api::{
-    CAP_CHAT_MESSAGE, METHOD_CHAT_SEND, PERM_MODEL, STATUS_CANCELLED, STATUS_PANIC,
+    Role, CAP_CHAT_MESSAGE, METHOD_CHAT_SEND, PERM_MODEL, STATUS_CANCELLED, STATUS_PANIC,
     STATUS_PERMISSION_DENIED,
 };
+use microchat_host::state::PersistedState;
 use microchat_host::{
-    ConsentStatus, DeleteOutcome, FsEvent, Manager, ManagerConfig, ManagerError, SourceStatus,
+    ConsentStatus, DeleteOutcome, FsEvent, HostRuntime, Manager, ManagerConfig, ManagerError,
+    RuntimeError, RuntimeRequest, SourceStatus,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -43,6 +45,7 @@ fn fixture_build_dir() -> &'static PathBuf {
             fixture_lib("fixture_panic_invoke"),
             fixture_lib("fixture_panic_init"),
             fixture_lib("fixture_bad_abi"),
+            fixture_lib("fixture_context"),
             fixture_lib("fixture_no_metadata"),
             fixture_lib("fixture_permission_denied"),
             fixture_lib("microchat_echo_chat"),
@@ -66,6 +69,7 @@ fn fixture_build_dir() -> &'static PathBuf {
             "fixture-panic-invoke",
             "fixture-panic-init",
             "fixture-bad-abi",
+            "fixture-context",
             "fixture-no-metadata",
             "fixture-permission-denied",
             "microchat-plugin-echo-chat",
@@ -341,9 +345,9 @@ fn accepted_update_starts_new_drains_inflight_old_and_unloads_old() {
 
     let old_call_manager = manager.clone();
     let old_call = thread::spawn(move || {
-        old_call_manager.route_capability(CAP_CHAT_MESSAGE, METHOD_CHAT_SEND, b"delay:400")
+        old_call_manager.route_capability(CAP_CHAT_MESSAGE, METHOD_CHAT_SEND, b"delay:1500")
     });
-    wait_for_log(&manager, "echo-v1:delay:400", Duration::from_secs(2));
+    wait_for_log(&manager, "echo-v1:delay:1500", Duration::from_secs(2));
 
     env.install("fixture_echo_v2", "echo.so");
     manager.scan().unwrap();
@@ -380,7 +384,7 @@ fn accepted_update_starts_new_drains_inflight_old_and_unloads_old() {
     assert_eq!(old_results.len(), 1);
     assert_eq!(
         old_results[0].result.as_ref().unwrap(),
-        b"echo-v1:delay:400"
+        b"echo-v1:delay:1500"
     );
     assert_eq!(
         manager.chat_send("after")[0].result.as_ref().unwrap(),
@@ -723,5 +727,200 @@ fn sample_echo_plugin_works_and_delete_failure_is_reported() {
         DeleteOutcome::DeleteFailed { path, .. } => assert_eq!(path, source),
         other => panic!("expected delete failure, got {other:?}"),
     }
+    assert!(manager.active_plugins().is_empty());
+}
+
+#[test]
+fn watcher_automatically_detects_plugins_and_updates_without_restart() {
+    let env = TestEnv::new("watcher");
+    let manager = env.manager();
+    let events = Arc::new(Mutex::new(Vec::<FsEvent>::new()));
+    let sink = events.clone();
+    let watcher = manager
+        .watch(Duration::from_millis(5), move |event| {
+            sink.lock().unwrap().push(event);
+        })
+        .unwrap();
+
+    env.install("fixture_echo_v1", "echo.so");
+    wait_until(
+        Duration::from_secs(5),
+        || manager.plugin_files().len() == 1,
+        "watcher discovers the new plugin",
+    );
+    wait_until(
+        Duration::from_secs(5),
+        || {
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, FsEvent::Added { .. }))
+        },
+        "watcher emits Added event",
+    );
+    let old_hash = hash_for(&manager, "microchat.fixture.echo", "1.0.0");
+    assert_eq!(manager.plugin_files()[0].decision, ConsentStatus::Pending);
+    assert!(manager.active_plugins().is_empty());
+
+    manager.accept_hash(&old_hash).unwrap();
+    assert_eq!(manager.active_plugins().len(), 1);
+    assert_eq!(
+        manager.chat_send("auto")[0].result.as_ref().unwrap(),
+        b"echo-v1:auto"
+    );
+
+    env.install("fixture_echo_v2", "echo.so");
+    wait_until(
+        Duration::from_secs(5),
+        || {
+            manager
+                .plugin_files()
+                .iter()
+                .any(|f| f.version == "2.0.0")
+        },
+        "watcher discovers the updated plugin",
+    );
+    wait_until(
+        Duration::from_secs(5),
+        || {
+            events.lock().unwrap().iter().any(|e| {
+                matches!(
+                    e,
+                    FsEvent::Changed {
+                        old_hash: old,
+                        new_hash: new,
+                        ..
+                    } if *old == old_hash && *new != old_hash
+                )
+            })
+        },
+        "watcher emits Changed event",
+    );
+    assert_eq!(manager.active_plugins()[0].version, "1.0.0");
+    assert_eq!(
+        manager.chat_send("old-stays")[0].result.as_ref().unwrap(),
+        b"echo-v1:old-stays"
+    );
+    drop(watcher);
+}
+
+#[test]
+fn session_message_routing_passes_context_and_records_history() {
+    let env = TestEnv::new("sessions");
+    env.install("fixture_context", "context.so");
+    let manager = env.manager();
+    manager.scan().unwrap();
+    let hash = hash_for(&manager, "microchat.fixture.context", "1.0.0");
+    manager.accept_hash(&hash).unwrap();
+
+    let session_id = manager.create_session("test session");
+    let results = manager
+        .send_session_message(session_id, "hello")
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    let reply = String::from_utf8(results[0].result.as_ref().unwrap().clone()).unwrap();
+    let session = manager.session(session_id).unwrap();
+    assert_eq!(session.title, "test session");
+    assert_eq!(session.messages.len(), 2);
+    assert_eq!(session.messages[0].role, Role::User);
+    assert_eq!(session.messages[0].content, "hello");
+    assert_eq!(session.messages[1].role, Role::Assistant);
+    assert_eq!(
+        reply,
+        format!(
+            "session={} message={} invocation=1 input=hello",
+            session_id, session.messages[0].id
+        )
+    );
+    assert_eq!(session.messages[1].content, reply);
+    assert!(session.messages[1].id > session.messages[0].id);
+    assert_eq!(manager.sessions().len(), 1);
+    assert!(matches!(
+        manager.send_session_message(9999, "x"),
+        Err(ManagerError::UnknownSession(9999))
+    ));
+}
+
+#[test]
+fn persisted_state_records_enabled_and_disabled_identities() {
+    let env = TestEnv::new("state_enabled");
+    env.install("fixture_echo_v1", "echo.so");
+    let manager = env.manager();
+    manager.scan().unwrap();
+    let hash = hash_for(&manager, "microchat.fixture.echo", "1.0.0");
+    manager.accept_hash(&hash).unwrap();
+
+    let state = PersistedState::load(&env.data).unwrap();
+    assert!(state.enabled.contains("microchat.fixture.echo"));
+    assert!(!state.disabled.contains("microchat.fixture.echo"));
+
+    manager.disable_identity("microchat.fixture.echo").unwrap();
+    let state = PersistedState::load(&env.data).unwrap();
+    assert!(!state.enabled.contains("microchat.fixture.echo"));
+    assert!(state.disabled.contains("microchat.fixture.echo"));
+
+    manager.enable_identity("microchat.fixture.echo").unwrap();
+    let state = PersistedState::load(&env.data).unwrap();
+    assert!(state.enabled.contains("microchat.fixture.echo"));
+    assert!(!state.disabled.contains("microchat.fixture.echo"));
+}
+
+struct WaitingRuntime {
+    started: (Mutex<bool>, Condvar),
+}
+
+impl WaitingRuntime {
+    fn new() -> Self {
+        Self {
+            started: (Mutex::new(false), Condvar::new()),
+        }
+    }
+
+    fn wait_started(&self) {
+        let (lock, cv) = &self.started;
+        let mut guard = lock.lock().unwrap();
+        while !*guard {
+            guard = cv.wait(guard).unwrap();
+        }
+    }
+}
+
+impl HostRuntime for WaitingRuntime {
+    fn call(&self, request: RuntimeRequest<'_>) -> Result<Vec<u8>, RuntimeError> {
+        {
+            let (lock, cv) = &self.started;
+            let mut guard = lock.lock().unwrap();
+            *guard = true;
+            cv.notify_all();
+        }
+        while !request.cancel.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(2));
+        }
+        Err(RuntimeError::Cancelled)
+    }
+}
+
+#[test]
+fn disabling_plugin_cancels_pending_async_host_call() {
+    let env = TestEnv::new("host_call_cancel");
+    env.install("microchat_assistant_chat", "assistant.so");
+    let runtime = Arc::new(WaitingRuntime::new());
+    let manager = Arc::new(
+        Manager::new(env.config().with_runtime(runtime.clone())).expect("manager"),
+    );
+    manager.scan().unwrap();
+    let hash = hash_for(&manager, "microchat.assistant-chat", "0.1.0");
+    manager.accept_hash(&hash).unwrap();
+
+    let call_manager = manager.clone();
+    let call = thread::spawn(move || call_manager.chat_send("wait for model"));
+    runtime.wait_started();
+
+    manager.disable_identity("microchat.assistant-chat").unwrap();
+    let results = call.join().unwrap();
+    assert_eq!(results.len(), 1);
+    let err = results[0].result.as_ref().unwrap_err();
+    assert_eq!(err.status, STATUS_CANCELLED);
     assert!(manager.active_plugins().is_empty());
 }

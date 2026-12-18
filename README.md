@@ -25,7 +25,7 @@ Arguments:
 - `--plugins-dir DIR` — plugin discovery directory (default `plugins`)
 - `--data-dir DIR` — host state and runtime data (default `microchat-data`)
 
-The menu handles plugin consent/management, generic chat routing, rescanning, and host logs. New plugins must be accepted before they load.
+The menu handles plugin consent/management, generic chat routing, rescanning, and host logs. The CLI also polls the plugins directory in the background and hot-loads accepted plugins and updates without restarting. New plugins must be accepted before they load.
 
 ## Sample plugins
 
@@ -34,9 +34,9 @@ The menu handles plugin consent/management, generic chat routing, rescanning, an
 
 ## Workspace
 
-- `crates/microchat-api` — versioned C ABI, FFI-safe types, metadata record, capability and permission constants, shared types.
+- `crates/microchat-api` — versioned C ABI, FFI-safe types, metadata record, capability and permission constants, shared message/session/storage/error types.
 - `crates/microchat-sdk` — safe plugin authoring API and `export_plugin!` macro with panic containment.
-- `crates/microchat-host` — host kernel library and `microchat` binary.
+- `crates/microchat-host` — host kernel library and `microchat` binary, including background plugin watching, session/message routing, and host runtime capabilities.
 - `plugins/` — sample feature plugins.
 - `fixtures/` — test fixture plugins used by integration tests.
 
@@ -44,4 +44,4 @@ The menu handles plugin consent/management, generic chat routing, rescanning, an
 
 Implement `microchat_sdk::Plugin`, then invoke `microchat_sdk::export_plugin!` with the plugin name, version, description, provided capabilities, requested permissions, and optional ABI version. Build the crate as `cdylib`.
 
-Each plugin is one native library with metadata embedded in the `.microchat.meta` section. Host approval, denial, and disabled state are stored in `<data-dir>/state.tsv`.
+Each plugin is one native library with metadata embedded in the `.microchat.meta` section. Host approval and denial decisions (by content hash) and enabled/disabled identity records are stored in `<data-dir>/state.tsv`.

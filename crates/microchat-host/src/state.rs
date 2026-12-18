@@ -40,6 +40,7 @@ pub enum Decision {
 #[derive(Clone, Debug, Default)]
 pub struct PersistedState {
     pub decisions: HashMap<String, Decision>,
+    pub enabled: HashSet<String>,
     pub disabled: HashSet<String>,
 }
 
@@ -89,6 +90,11 @@ impl PersistedState {
                     let hash = String::from_utf8(hash_bytes).map_err(|_| bad())?;
                     state.decisions.insert(hash, decision);
                 }
+                Some("enabled") if fields.len() == 2 => {
+                    let identity_bytes = hex_decode(fields[1]).map_err(|_| bad())?;
+                    let identity = String::from_utf8(identity_bytes).map_err(|_| bad())?;
+                    state.enabled.insert(identity);
+                }
                 Some("disabled") if fields.len() == 2 => {
                     let identity_bytes = hex_decode(fields[1]).map_err(|_| bad())?;
                     let identity = String::from_utf8(identity_bytes).map_err(|_| bad())?;
@@ -111,6 +117,11 @@ impl PersistedState {
                 Decision::Denied => "denied",
             };
             out.push_str(&format!("{dec}\t{}\n", hex_encode(hash.as_bytes())));
+        }
+        let mut enabled: Vec<_> = self.enabled.iter().collect();
+        enabled.sort();
+        for identity in enabled {
+            out.push_str(&format!("enabled\t{}\n", hex_encode(identity.as_bytes())));
         }
         let mut disabled: Vec<_> = self.disabled.iter().collect();
         disabled.sort();
@@ -142,10 +153,12 @@ mod tests {
         let mut st = PersistedState::default();
         st.decisions.insert("abc123".into(), Decision::Approved);
         st.decisions.insert("deadbeef".into(), Decision::Denied);
+        st.enabled.insert("example.enabled".into());
         st.disabled.insert("example.plugin".into());
         st.save(&dir).unwrap();
         let loaded = PersistedState::load(&dir).unwrap();
         assert_eq!(loaded.decisions, st.decisions);
+        assert_eq!(loaded.enabled, st.enabled);
         assert_eq!(loaded.disabled, st.disabled);
         let _ = fs::remove_dir_all(&dir);
     }

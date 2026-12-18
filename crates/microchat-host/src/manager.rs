@@ -2,13 +2,15 @@
 //! hot load/update, draining, disable/delete, and capability routing.
 
 use microchat_api::{
-    parse_metadata, ABI_VERSION, CAP_CHAT_MESSAGE, METHOD_CHAT_SEND, PluginMetadata,
+    parse_metadata, ABI_VERSION, CAP_CHAT_MESSAGE, METHOD_CHAT_SEND, Message, PluginMetadata, Role,
+    Session,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::instance::{InstanceInfo, InvokeError, LogEntry, PluginInstance};
@@ -58,6 +60,7 @@ pub enum ManagerError {
     MissingFile(String),
     UnknownHash(String),
     UnknownPlugin(String),
+    UnknownSession(u64),
     LoadFailed(String),
     State(String),
     Io(String),
@@ -71,6 +74,7 @@ impl fmt::Display for ManagerError {
             ManagerError::MissingFile(m) => write!(f, "missing file: {m}"),
             ManagerError::UnknownHash(m) => write!(f, "unknown content hash: {m}"),
             ManagerError::UnknownPlugin(m) => write!(f, "unknown plugin: {m}"),
+            ManagerError::UnknownSession(m) => write!(f, "unknown session: {m}"),
             ManagerError::LoadFailed(m) => write!(f, "plugin load failed: {m}"),
             ManagerError::State(m) => write!(f, "state error: {m}"),
             ManagerError::Io(m) => write!(f, "io error: {m}"),
@@ -179,6 +183,13 @@ struct FileRecord {
 }
 
 #[derive(Default)]
+struct SessionState {
+    next_session_id: u64,
+    next_message_id: u64,
+    sessions: BTreeMap<u64, Session>,
+}
+
+#[derive(Default)]
 struct Inner {
     state: PersistedState,
     files: BTreeMap<PathBuf, FileRecord>,
@@ -186,6 +197,21 @@ struct Inner {
     active: BTreeMap<String, Arc<PluginInstance>>,
     last_seen: BTreeMap<PathBuf, String>,
     load_errors: HashMap<String, String>,
+}
+
+/// Background plugin directory watcher. Drop it to stop watching.
+pub struct ManagerWatcher {
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for ManagerWatcher {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 pub struct Manager {
@@ -199,6 +225,7 @@ pub struct Manager {
     logs: Arc<Mutex<Vec<LogEntry>>>,
     op_lock: Mutex<()>,
     inner: Mutex<Inner>,
+    sessions: Mutex<SessionState>,
 }
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -233,6 +260,60 @@ impl Manager {
                 state,
                 ..Default::default()
             }),
+            sessions: Mutex::new(SessionState::default()),
+        })
+    }
+
+    /// Starts a background scanner that polls for plugin changes and invokes
+    /// `on_event` for each synthesized filesystem event. Approved updates are
+    /// loaded by the scan itself. Dropping the returned watcher stops it.
+    pub fn watch<F>(
+        self: &Arc<Self>,
+        interval: Duration,
+        mut on_event: F,
+    ) -> Result<ManagerWatcher, ManagerError>
+    where
+        F: FnMut(FsEvent) + Send + 'static,
+    {
+        let (stop, rx) = mpsc::channel::<()>();
+        let weak: Weak<Manager> = Arc::downgrade(self);
+        let interval = if interval.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            interval
+        };
+        let thread = thread::Builder::new()
+            .name("microchat-watcher".into())
+            .spawn(move || loop {
+                match rx.recv_timeout(interval) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let Some(manager) = weak.upgrade() else {
+                            break;
+                        };
+                        match manager.scan() {
+                            Ok(events) => {
+                                for event in events {
+                                    let _ = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| on_event(event)),
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                lock_unpoisoned(&manager.logs).push(LogEntry {
+                                    plugin: "host".into(),
+                                    level: 3,
+                                    message: format!("watcher scan failed: {error}"),
+                                });
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| ManagerError::Io(format!("spawn plugin watcher: {e}")))?;
+        Ok(ManagerWatcher {
+            stop: Some(stop),
+            thread: Some(thread),
         })
     }
 
@@ -640,6 +721,9 @@ impl Manager {
                 .find(|f| f.hash == hash)
                 .cloned()
                 .ok_or_else(|| ManagerError::UnknownHash(hash.to_string()))?;
+            let identity = record.metadata.name.clone();
+            let disabled = inner.state.disabled.contains(&identity);
+            let added_enabled = !disabled && inner.state.enabled.insert(identity.clone());
             let previous = inner.state.decisions.insert(
                 hash.to_string(),
                 Decision::Approved,
@@ -653,13 +737,15 @@ impl Manager {
                         inner.state.decisions.remove(hash);
                     }
                 }
+                if added_enabled {
+                    inner.state.enabled.remove(&identity);
+                }
                 return Err(e);
             }
             inner.load_errors.remove(hash);
-            let disabled = inner.state.disabled.contains(&record.metadata.name);
             let already_active = inner
                 .active
-                .get(&record.metadata.name)
+                .get(&identity)
                 .map(|i| i.info.hash == hash)
                 .unwrap_or(false);
             (record, disabled, already_active)
@@ -711,10 +797,16 @@ impl Manager {
         let _op = lock_unpoisoned(&self.op_lock);
         {
             let mut inner = lock_unpoisoned(&self.inner);
-            let removed = inner.state.disabled.remove(identity);
-            if removed {
+            let removed_disabled = inner.state.disabled.remove(identity);
+            let added_enabled = inner.state.enabled.insert(identity.to_string());
+            if removed_disabled || added_enabled {
                 if let Err(e) = self.persist_locked(&inner) {
-                    inner.state.disabled.insert(identity.to_string());
+                    if removed_disabled {
+                        inner.state.disabled.insert(identity.to_string());
+                    }
+                    if added_enabled {
+                        inner.state.enabled.remove(identity);
+                    }
                     return Err(e);
                 }
             }
@@ -736,11 +828,16 @@ impl Manager {
         let _op = lock_unpoisoned(&self.op_lock);
         let old = {
             let mut inner = lock_unpoisoned(&self.inner);
-            let was_disabled = inner.state.disabled.contains(identity);
-            inner.state.disabled.insert(identity.to_string());
-            if !was_disabled {
+            let added_disabled = inner.state.disabled.insert(identity.to_string());
+            let removed_enabled = inner.state.enabled.remove(identity);
+            if added_disabled || removed_enabled {
                 if let Err(e) = self.persist_locked(&inner) {
-                    inner.state.disabled.remove(identity);
+                    if added_disabled {
+                        inner.state.disabled.remove(identity);
+                    }
+                    if removed_enabled {
+                        inner.state.enabled.insert(identity.to_string());
+                    }
                     return Err(e);
                 }
             }
@@ -770,11 +867,16 @@ impl Manager {
                 .find(|f| f.metadata.name == identity)
                 .map(|f| (f.path.clone(), f.hash.clone()));
             let target = active_target.or(file_target);
-            let was_disabled = inner.state.disabled.contains(identity);
-            inner.state.disabled.insert(identity.to_string());
-            if !was_disabled {
+            let added_disabled = inner.state.disabled.insert(identity.to_string());
+            let removed_enabled = inner.state.enabled.remove(identity);
+            if added_disabled || removed_enabled {
                 if let Err(e) = self.persist_locked(&inner) {
-                    inner.state.disabled.remove(identity);
+                    if added_disabled {
+                        inner.state.disabled.remove(identity);
+                    }
+                    if removed_enabled {
+                        inner.state.enabled.insert(identity.to_string());
+                    }
                     return Err(e);
                 }
             }
@@ -839,6 +941,35 @@ impl Manager {
         instances
     }
 
+    pub fn create_session(&self, title: impl Into<String>) -> u64 {
+        let mut state = lock_unpoisoned(&self.sessions);
+        let mut id = state.next_session_id.wrapping_add(1).max(1);
+        while state.sessions.contains_key(&id) {
+            id = id.wrapping_add(1).max(1);
+        }
+        state.next_session_id = id;
+        state.sessions.insert(
+            id,
+            Session {
+                id,
+                title: title.into(),
+                messages: Vec::new(),
+            },
+        );
+        id
+    }
+
+    pub fn sessions(&self) -> Vec<Session> {
+        lock_unpoisoned(&self.sessions).sessions.values().cloned().collect()
+    }
+
+    pub fn session(&self, session_id: u64) -> Option<Session> {
+        lock_unpoisoned(&self.sessions)
+            .sessions
+            .get(&session_id)
+            .cloned()
+    }
+
     /// Routes a capability invocation to every enabled plugin instance that
     /// registered the capability. Invocation runs outside manager locks so
     /// concurrent disable/update can cancel or drain it cooperatively.
@@ -848,12 +979,23 @@ impl Manager {
         method: u32,
         payload: &[u8],
     ) -> Vec<RouteResult> {
+        self.route_capability_with_context(capability, method, payload, 0, 0)
+    }
+
+    pub fn route_capability_with_context(
+        &self,
+        capability: u64,
+        method: u32,
+        payload: &[u8],
+        session_id: u64,
+        message_id: u64,
+    ) -> Vec<RouteResult> {
         self.active_instances_with(capability)
             .into_iter()
             .map(|inst| {
                 let plugin = inst.info.identity.clone();
                 let version = inst.info.version.clone();
-                let result = inst.invoke(capability, method, payload, 0, 0);
+                let result = inst.invoke(capability, method, payload, session_id, message_id);
                 RouteResult {
                     plugin,
                     version,
@@ -865,6 +1007,55 @@ impl Manager {
 
     pub fn chat_send(&self, message: &str) -> Vec<RouteResult> {
         self.route_capability(CAP_CHAT_MESSAGE, METHOD_CHAT_SEND, message.as_bytes())
+    }
+
+    pub fn send_session_message(
+        &self,
+        session_id: u64,
+        content: &str,
+    ) -> Result<Vec<RouteResult>, ManagerError> {
+        let message_id = {
+            let mut state = lock_unpoisoned(&self.sessions);
+            if !state.sessions.contains_key(&session_id) {
+                return Err(ManagerError::UnknownSession(session_id));
+            }
+            state.next_message_id = state.next_message_id.wrapping_add(1).max(1);
+            let id = state.next_message_id;
+            if let Some(session) = state.sessions.get_mut(&session_id) {
+                session.messages.push(Message {
+                    id,
+                    session_id,
+                    role: Role::User,
+                    content: content.to_string(),
+                });
+            }
+            id
+        };
+        let results = self.route_capability_with_context(
+            CAP_CHAT_MESSAGE,
+            METHOD_CHAT_SEND,
+            content.as_bytes(),
+            session_id,
+            message_id,
+        );
+        {
+            let mut state = lock_unpoisoned(&self.sessions);
+            for result in &results {
+                if let Ok(bytes) = &result.result {
+                    state.next_message_id = state.next_message_id.wrapping_add(1).max(1);
+                    let id = state.next_message_id;
+                    if let Some(session) = state.sessions.get_mut(&session_id) {
+                        session.messages.push(Message {
+                            id,
+                            session_id,
+                            role: Role::Assistant,
+                            content: String::from_utf8_lossy(bytes).into_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(results)
     }
 
     pub fn invoke_identity(
@@ -920,6 +1111,19 @@ fn validate_native_header(bytes: &[u8]) -> Result<(), String> {
     }
     if &bytes[0..4] != b"\x7fELF" {
         return Err("not a native Linux ELF binary".into());
+    }
+    let expected_class = if std::mem::size_of::<usize>() == 8 { 2 } else { 1 };
+    if bytes[4] != expected_class {
+        return Err(format!(
+            "ELF class {} does not match host pointer width",
+            bytes[4]
+        ));
+    }
+    if bytes[5] != 1 {
+        return Err("unsupported non-little-endian ELF binary".into());
+    }
+    if bytes[6] != 1 {
+        return Err("unsupported ELF version".into());
     }
     let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
     if e_type != 3 {
