@@ -25,7 +25,7 @@ Arguments:
 - `--plugins-dir DIR` — plugin discovery directory (default `plugins`)
 - `--data-dir DIR` — host state and runtime data (default `microchat-data`)
 
-The menu handles plugin consent/management, generic chat routing, rescanning, and host logs. The CLI also polls the plugins directory in the background and hot-loads accepted plugins and updates without restarting. New plugins must be accepted before they load.
+The CLI starts with a plain prompt and polls the plugins directory in the background, hot-loading accepted plugins and updates without restarting. New plugins must be accepted before they load. Plain text at the prompt goes to enabled chat plugins; host actions use slash commands (type `/help` for the list). Press Tab after `/` to show and filter command choices, Esc to cancel the current input, and Ctrl-C or Ctrl-D twice to exit. Pending plugins show an inline consent card with Accept, Deny, or later choices. Denied files stay quiet until changed or explicitly accepted.
 
 ## Sample plugins
 
