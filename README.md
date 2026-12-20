@@ -1,5 +1,10 @@
 # Microchat
 
+[![CI](https://github.com/EternalNooblet/microchat/actions/workflows/ci.yml/badge.svg)](https://github.com/EternalNooblet/microchat/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-2021-orange)](https://www.rust-lang.org)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey)]()
+
 A lightweight harness that runs AI assistants in a rich TUI chat where everything is a plugin. Add or remove plugins on the fly without restarting the harness. Everything including the plugins is written in Rust.
 
 ![microtui running in the Microchat terminal interface](docs/images/microtui-default.png)
