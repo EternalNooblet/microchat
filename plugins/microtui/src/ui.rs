@@ -25,7 +25,7 @@ pub type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 const TICK_INTERVAL: Duration = Duration::from_millis(50);
 const CONSENT_PROMPT: &str = "Accept [y] / Deny [n] / later [Enter]:";
 const INPUT_HINT: &str =
-    "Tab complete commands & paths · ↑↓ history · PgUp/PgDn scroll · Enter send · Ctrl-C twice to exit";
+    "Tab complete commands & paths · ↑↓ history · PgUp/PgDn scroll · Enter send · F2 panels · Ctrl-C twice to exit";
 
 #[derive(Clone, Debug)]
 struct CompletionMenu {
@@ -48,10 +48,15 @@ pub struct App {
     transcript_scroll: usize,
     transcript_viewport: usize,
     transcript_total: usize,
+    panels_visible: bool,
+    cwd: String,
 }
 
 impl App {
     pub fn new() -> Self {
+        let cwd = std::env::current_dir()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "?".to_string());
         Self {
             input: LineInput::new(),
             completion: None,
@@ -65,6 +70,8 @@ impl App {
             transcript_scroll: 0,
             transcript_viewport: 0,
             transcript_total: 0,
+            panels_visible: false,
+            cwd,
         }
     }
 
@@ -165,6 +172,10 @@ impl App {
         }
 
         match key.code {
+            KeyCode::F(2) => {
+                self.panels_visible = !self.panels_visible;
+                None
+            }
             KeyCode::Tab | KeyCode::BackTab => {
                 if !consent_active {
                     let back = matches!(key.code, KeyCode::BackTab)
@@ -522,7 +533,7 @@ impl App {
 
         self.render_header(frame, header_area, snapshot);
 
-        if body_area.width >= 92 {
+        if self.panels_visible && body_area.width >= 92 {
             let body = Layout::horizontal([
                 Constraint::Percentage(68),
                 Constraint::Percentage(32),
@@ -552,34 +563,18 @@ impl App {
         }
     }
 
-    fn render_header(&self, frame: &mut Frame, area: Rect, snapshot: &UiSnapshot) {
-        let active_with_file = snapshot.files.iter().filter(|file| file.active).count();
-        let active = active_with_file + snapshot.active_without_file.len();
-        let pending = snapshot
-            .files
-            .iter()
-            .filter(|file| file.decision == UiDecision::Pending)
-            .count();
-        let invalid = snapshot.invalid_files.len();
-        let left = format!(
-            " Microchat #{} │ {} active · {} plugin file{} · {} pending · {} invalid ",
-            snapshot.session_id,
-            active,
-            snapshot.files.len(),
-            if snapshot.files.len() == 1 { "" } else { "s" },
-            pending,
-            invalid
-        );
-        let right = format!(" {} ", snapshot.plugins_dir);
+    fn render_header(&self, frame: &mut Frame, area: Rect, _snapshot: &UiSnapshot) {
+        let left = " Microchat ".to_string();
+        let right = format!(" {} ", self.cwd);
         let width = area.width as usize;
         let left = truncate_to_width(&left, width);
         let left_width = str_width(&left);
         let mut line = left;
-        if left_width + 1 < width {
+        if left_width < width {
             let remaining = width - left_width;
-            let right_text = truncate_to_width(&right, remaining.saturating_sub(1));
+            let right_text = truncate_left_to_width(&right, remaining);
             let right_width = str_width(&right_text);
-            let spaces = remaining.saturating_sub(right_width).max(1);
+            let spaces = remaining.saturating_sub(right_width);
             line.push_str(&" ".repeat(spaces));
             line.push_str(&right_text);
             if str_width(&line) > width {
@@ -601,12 +596,7 @@ impl App {
         let block = Block::new()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title_style(
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            );
+            .border_style(Style::default().fg(Color::DarkGray));
         let inner = block.inner(area);
         let width = inner.width as usize;
         let mut lines: Vec<Line> = Vec::new();
@@ -633,12 +623,6 @@ impl App {
             self.transcript_scroll = max_scroll;
             self.transcript_auto_follow = true;
         }
-        let title = if self.transcript_auto_follow || max_scroll == 0 {
-            " Chat & Output ".to_string()
-        } else {
-            format!(" Chat & Output {}/{} ", self.transcript_scroll + 1, max_scroll + 1)
-        };
-        let block = block.title(title);
         let scroll = self.transcript_scroll.min(u16::MAX as usize) as u16;
         frame.render_widget(
             Paragraph::new(lines).block(block).scroll((scroll, 0)),
@@ -1113,6 +1097,30 @@ fn truncate_to_width(text: &str, width: usize) -> String {
     out
 }
 
+fn truncate_left_to_width(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if str_width(text) <= width {
+        return text.to_string();
+    }
+    if width == 1 {
+        return "…".to_string();
+    }
+    let mut reversed = Vec::new();
+    let mut used = 1usize;
+    for ch in text.chars().rev() {
+        let w = char_width(ch);
+        if used + w > width {
+            break;
+        }
+        reversed.push(ch);
+        used += w;
+    }
+    reversed.push('…');
+    reversed.into_iter().rev().collect()
+}
+
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
     if width == 0 {
         return vec![String::new()];
@@ -1173,7 +1181,9 @@ mod tests {
     fn wraps_and_truncates_by_display_width() {
         assert_eq!(wrap_text("abc", 2), vec!["ab", "c"]);
         assert_eq!(truncate_to_width("abcdef", 3), "abc");
+        assert_eq!(truncate_left_to_width("abcdef", 4), "…def");
         assert_eq!(sanitize_paste("a\nb\tc"), "a b c");
+        assert!(!App::new().panels_visible);
     }
 
     #[test]
@@ -1267,6 +1277,13 @@ mod tests {
                 .draw(|frame| app.render(frame, &snapshot))
                 .unwrap();
         }
+        app.panels_visible = true;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| app.render(frame, &snapshot))
+            .unwrap();
+        app.panels_visible = false;
 
         snapshot.consent = Some(UiConsentCard {
             identity: "microchat.pending".into(),

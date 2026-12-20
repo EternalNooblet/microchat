@@ -2,7 +2,7 @@
 
 Native Rust AI harness with in-process native plugins. The `microchat` host binary is the only OS process; plugins are Rust `cdylib` libraries loaded and unloaded with `dlopen`/`dlclose`.
 
-![microtui running in the Microchat terminal interface](docs/images/microtui-screenshot.png)
+![microtui running in the Microchat terminal interface](docs/images/microtui-default.png)
 
 ## Build and test
 
@@ -30,7 +30,7 @@ Arguments:
 
 The CLI starts with a plain prompt and polls the plugins directory in the background, hot-loading accepted plugins and updates without restarting. New plugins must be accepted before they load. Plain text at the prompt goes to enabled chat plugins; host actions use slash commands (type `/help` for the list). Press Tab after `/` to show and filter command choices, Esc to cancel the current input, and Ctrl-C or Ctrl-D twice to exit. Pending plugins show an inline consent card with Accept, Deny, or later choices. Denied files stay quiet until changed or explicitly accepted.
 
-If `microtui` is approved and enabled in an interactive terminal, the host opens its full-screen TUI instead of the plain prompt. The TUI provides every host command and consent flow, a scrollable chat/output view, plugin and log sidebars, and bash-style completion for slash commands and existing file paths (`Tab`, arrow keys, `Enter`, `Esc`; paths with spaces are backslash-escaped). Disabling the TUI plugin returns to the plain prompt, and enabling it switches back. Piped or non-terminal sessions keep using the plain prompt.
+If `microtui` is approved and enabled in an interactive terminal, the host opens its full-screen TUI instead of the plain prompt. The TUI provides every host command and consent flow, a clean top bar with the current directory, a full-width scrollable chat/output view, optional plugin and log sidebars (`F2`, hidden by default), and bash-style completion for slash commands and existing file paths (`Tab`, arrow keys, `Enter`, `Esc`; paths with spaces are backslash-escaped). Disabling the TUI plugin returns to the plain prompt, and enabling it switches back. Piped or non-terminal sessions keep using the plain prompt.
 
 ## Sample plugins
 
