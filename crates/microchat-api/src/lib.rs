@@ -5,6 +5,9 @@
 
 use std::fmt;
 
+mod ui;
+pub use ui::*;
+
 pub const ABI_VERSION: u32 = 1;
 pub const METADATA_FORMAT_VERSION: u32 = 1;
 pub const METADATA_MAGIC: [u8; 8] = *b"MCHATPL1";
@@ -18,7 +21,10 @@ pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Capabilities a plugin can provide/register with the host.
 pub const CAP_CHAT_MESSAGE: u64 = 1 << 0;
-pub const PROVIDED_CAPABILITIES_ALL: u64 = CAP_CHAT_MESSAGE;
+/// A host-driven full-screen UI shell. The host sends UI state snapshots and
+/// executes actions returned by the plugin.
+pub const CAP_UI_SHELL: u64 = 1 << 1;
+pub const PROVIDED_CAPABILITIES_ALL: u64 = CAP_CHAT_MESSAGE | CAP_UI_SHELL;
 
 /// Host runtime permissions a plugin can request. The host enforces these at
 /// every host call; a plugin never receives access it did not declare.
@@ -41,11 +47,13 @@ pub const HOST_CAP_STORAGE: u32 = 6;
 
 /// Capability methods.
 pub const METHOD_CHAT_SEND: u32 = 1;
+pub const METHOD_UI_TICK: u32 = 1;
 
 /// Human-readable names shown in consent menus.
 pub fn capability_name(bit: u64) -> &'static str {
     match bit {
         CAP_CHAT_MESSAGE => "chat.message",
+        CAP_UI_SHELL => "ui.shell",
         _ => "unknown",
     }
 }

@@ -1,7 +1,7 @@
 # Microchat Rust AI Harness — Architecture Plan
 
 Date: 2026-12-18
-Status: Core architecture, plugin lifecycle, host runtime capabilities, and session routing implemented and verified. Remaining open work: complete initial feature list, plugin-owned chat UI/providers/tools, and production model/HTTP backends.
+Status: Core architecture, plugin lifecycle, host runtime capabilities, session routing, the host-driven `ui.shell` protocol, and the first real UI plugin (`microtui`) are implemented and verified. Remaining open work: complete initial feature list, plugin-owned providers/tools, and production model/HTTP backends.
 
 ## Goal
 
@@ -15,6 +15,7 @@ Build an ultra-lightweight, native-speed AI harness in Rust. Every user-facing f
 - **Single plugin file:** no sidecar metadata or configuration files beside the plugin.
 - **Native hot loading and unloading:** plugins load at runtime, accept work, drain, and unload without restarting the harness.
 - **Minimal kernel:** only essential infrastructure lives in the host. Features remain plugins.
+- **UI library:** `ratatui` 0.30.2 with only `std` and `layout-cache` enabled and `ratatui-crossterm`/`crossterm` 0.29 as the backend, giving built-in layout/widgets with the smallest practical dependency set for the default backend. (A Termion backend pulls fewer crates but is Unix-only and needs a custom input/resize/paste loop.)
 - **No experimental runtime platform:** use stable Rust and straightforward native tooling.
 
 Development environment: Linux x86_64. A plugin binary is built for its target OS and CPU.
@@ -107,12 +108,12 @@ Workspace crate names, dependency choices, standard-library threading/loader app
 
 ## Open items
 
-1. **Open:** Collect the complete initial feature list (two sample chat plugins exist).
-2. **Baseline done:** Group features by capability type and identify shared kernel primitives (capability/permission bitmasks in `microchat-api`).
-3. **Baseline done:** Define the smallest capability contracts and message/session data model (`chat.message`, permission-gated host capabilities, shared `Message`/`Session` types, host session routing).
+1. **Open:** Collect the complete initial feature list (two sample chat plugins and the `microtui` UI plugin exist).
+2. **Baseline done:** Group features by capability type and identify shared kernel primitives (capability/permission bitmasks in `microchat-api`; `ui.shell` capability and snapshot/action protocol).
+3. **Baseline done:** Define the smallest capability contracts and message/session data model (`chat.message`, `ui.shell`, permission-gated host capabilities, shared `Message`/`Session` types, host session routing).
 4. **Done:** Define the C ABI and plugin metadata format (ABI v1 and embedded metadata record).
 5. **Done:** Decide how asynchronous host capabilities and cancellation cross the boundary safely (handle-based start/poll/cancel with cooperative cancellation).
-6. **Done:** Choose concrete dependencies and workspace layout (standard-library-first workspace described in README).
+6. **Done:** Choose concrete dependencies and workspace layout (standard-library-first workspace plus slim Ratatui/Crossterm dependencies for the `microtui` plugin).
 7. **Done:** Implement and verify the plugin lifecycle and consent rules before feature plugins (verified by lifecycle tests).
 
 ## Ruled out

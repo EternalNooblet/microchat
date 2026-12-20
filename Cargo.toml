@@ -6,6 +6,7 @@ members = [
     "crates/microchat-host",
     "plugins/echo-chat",
     "plugins/assistant-chat",
+    "plugins/microtui",
     "fixtures/fixture-echo-v1",
     "fixtures/fixture-echo-v2",
     "fixtures/fixture-panic-invoke",

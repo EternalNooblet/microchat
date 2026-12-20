@@ -1,2 +1,3 @@
 /target
 /microchat-data
+/plugins/*.so

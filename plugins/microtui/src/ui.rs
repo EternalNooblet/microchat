@@ -1,0 +1,1288 @@
+use crate::completion::{
+    apply_replacement, completion_suffix, compute_completions, longest_common_prefix,
+    CompletionCandidate, CompletionKind,
+};
+use crate::input::LineInput;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use microchat_sdk::{
+    UiAction, UiConsentCard, UiDecision, UiSnapshot, UiTranscriptKind,
+};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph,
+};
+use ratatui::{Frame, Terminal};
+use ratatui_crossterm::CrosstermBackend;
+use std::io::{self, Stdout};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthChar;
+
+pub type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
+
+const TICK_INTERVAL: Duration = Duration::from_millis(50);
+const CONSENT_PROMPT: &str = "Accept [y] / Deny [n] / later [Enter]:";
+const INPUT_HINT: &str =
+    "Tab complete commands & paths · ↑↓ history · PgUp/PgDn scroll · Enter send · Ctrl-C twice to exit";
+
+#[derive(Clone, Debug)]
+struct CompletionMenu {
+    token_start: usize,
+    token_end: usize,
+    candidates: Vec<CompletionCandidate>,
+    selected: usize,
+}
+
+pub struct App {
+    input: LineInput,
+    completion: Option<CompletionMenu>,
+    confirm_exit: bool,
+    notice: Option<String>,
+    last_consent_hash: Option<String>,
+    history: Vec<String>,
+    history_index: Option<usize>,
+    history_draft: String,
+    transcript_auto_follow: bool,
+    transcript_scroll: usize,
+    transcript_viewport: usize,
+    transcript_total: usize,
+}
+
+impl App {
+    pub fn new() -> Self {
+        Self {
+            input: LineInput::new(),
+            completion: None,
+            confirm_exit: false,
+            notice: None,
+            last_consent_hash: None,
+            history: Vec::new(),
+            history_index: None,
+            history_draft: String::new(),
+            transcript_auto_follow: true,
+            transcript_scroll: 0,
+            transcript_viewport: 0,
+            transcript_total: 0,
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        terminal: &mut TuiTerminal,
+        snapshot: &UiSnapshot,
+    ) -> io::Result<UiAction> {
+        self.sync_consent(snapshot);
+        let deadline = Instant::now() + TICK_INTERVAL;
+        let mut dirty = true;
+        loop {
+            if dirty {
+                terminal.draw(|frame| self.render(frame, snapshot))?;
+                dirty = false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(UiAction::tick());
+            }
+            let timeout = deadline.saturating_duration_since(now);
+            if !event::poll(timeout)? {
+                return Ok(UiAction::tick());
+            }
+            match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    if let Some(action) = self.handle_key(key, snapshot) {
+                        return Ok(action);
+                    }
+                    dirty = true;
+                }
+                Event::Resize(_, _) => {
+                    dirty = true;
+                }
+                Event::Paste(text) => {
+                    if !self.confirm_exit {
+                        let cleaned = sanitize_paste(&text);
+                        if !cleaned.is_empty() {
+                            self.input.insert_str(&cleaned);
+                            self.completion = None;
+                            self.notice = None;
+                            self.history_index = None;
+                            dirty = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn sync_consent(&mut self, snapshot: &UiSnapshot) {
+        let current = snapshot.consent.as_ref().map(|card| card.hash.clone());
+        if current != self.last_consent_hash {
+            self.input.clear();
+            self.completion = None;
+            self.confirm_exit = false;
+            self.notice = None;
+            self.history_index = None;
+            self.history_draft.clear();
+            self.last_consent_hash = current;
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, snapshot: &UiSnapshot) -> Option<UiAction> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let consent_active = snapshot.consent.is_some();
+
+        if self.confirm_exit {
+            match key.code {
+                KeyCode::Char(ch) if ctrl && matches!(ch.to_ascii_lowercase(), 'c' | 'd') => {
+                    return Some(UiAction::quit());
+                }
+                KeyCode::Esc => {
+                    self.confirm_exit = false;
+                }
+                _ => {}
+            }
+            return None;
+        }
+
+        if ctrl {
+            if let KeyCode::Char(ch) = key.code {
+                if matches!(ch.to_ascii_lowercase(), 'c' | 'd') {
+                    self.confirm_exit = true;
+                    self.completion = None;
+                    self.notice = None;
+                    return None;
+                }
+            }
+        }
+
+        if !consent_active {
+            if let Some(action) = self.handle_scroll_key(key) {
+                return Some(action);
+            }
+        }
+
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab => {
+                if !consent_active {
+                    let back = matches!(key.code, KeyCode::BackTab)
+                        || key.modifiers.contains(KeyModifiers::SHIFT);
+                    self.handle_tab(snapshot, back);
+                }
+                None
+            }
+            KeyCode::Up => {
+                if !consent_active {
+                    if let Some(menu) = self.completion.as_mut() {
+                        if !menu.candidates.is_empty() {
+                            menu.selected =
+                                (menu.selected + menu.candidates.len() - 1) % menu.candidates.len();
+                        }
+                    } else {
+                        self.history_up();
+                    }
+                }
+                None
+            }
+            KeyCode::Down => {
+                if !consent_active {
+                    if let Some(menu) = self.completion.as_mut() {
+                        if !menu.candidates.is_empty() {
+                            menu.selected = (menu.selected + 1) % menu.candidates.len();
+                        }
+                    } else {
+                        self.history_down();
+                    }
+                }
+                None
+            }
+            KeyCode::Enter => {
+                if !consent_active && self.completion.is_some() {
+                    self.apply_selected_completion();
+                    return None;
+                }
+                self.submit(snapshot)
+            }
+            KeyCode::Esc => {
+                if self.completion.is_some() {
+                    self.completion = None;
+                    self.notice = None;
+                } else {
+                    self.input.clear();
+                    self.notice = None;
+                    self.history_index = None;
+                }
+                None
+            }
+            KeyCode::Left => {
+                self.close_completion_for_edit();
+                self.input.move_left();
+                None
+            }
+            KeyCode::Right => {
+                self.close_completion_for_edit();
+                self.input.move_right();
+                None
+            }
+            KeyCode::Home => {
+                self.close_completion_for_edit();
+                self.input.home();
+                None
+            }
+            KeyCode::End => {
+                self.close_completion_for_edit();
+                self.input.end();
+                None
+            }
+            KeyCode::Backspace => {
+                self.close_completion_for_edit();
+                self.input.backspace();
+                None
+            }
+            KeyCode::Delete => {
+                self.close_completion_for_edit();
+                self.input.delete();
+                None
+            }
+            KeyCode::Char(ch) if ctrl => {
+                match ch.to_ascii_lowercase() {
+                    'a' => {
+                        self.close_completion_for_edit();
+                        self.input.home();
+                    }
+                    'e' => {
+                        self.close_completion_for_edit();
+                        self.input.end();
+                    }
+                    'u' => {
+                        self.close_completion_for_edit();
+                        self.input.clear_before();
+                    }
+                    'k' => {
+                        self.close_completion_for_edit();
+                        self.input.clear_after();
+                    }
+                    'w' => {
+                        self.close_completion_for_edit();
+                        self.input.delete_word_before();
+                    }
+                    'b' => {
+                        self.close_completion_for_edit();
+                        self.input.move_left();
+                    }
+                    'f' => {
+                        self.close_completion_for_edit();
+                        self.input.move_right();
+                    }
+                    'h' => {
+                        self.close_completion_for_edit();
+                        self.input.backspace();
+                    }
+                    'p' if !consent_active => {
+                        self.close_completion_for_edit();
+                        self.history_up();
+                    }
+                    'n' if !consent_active => {
+                        self.close_completion_for_edit();
+                        self.history_down();
+                    }
+                    'l' => {}
+                    _ => {}
+                }
+                None
+            }
+            KeyCode::Char(ch) if !alt => {
+                self.close_completion_for_edit();
+                self.input.insert_char(ch);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn handle_scroll_key(&mut self, key: KeyEvent) -> Option<UiAction> {
+        match key.code {
+            KeyCode::PageUp => {
+                let max_scroll = self
+                    .transcript_total
+                    .saturating_sub(self.transcript_viewport);
+                if self.transcript_auto_follow {
+                    self.transcript_scroll = max_scroll;
+                    self.transcript_auto_follow = false;
+                }
+                let page = self.transcript_viewport.saturating_sub(1).max(1);
+                self.transcript_scroll = self.transcript_scroll.saturating_sub(page);
+            }
+            KeyCode::PageDown => {
+                let max_scroll = self
+                    .transcript_total
+                    .saturating_sub(self.transcript_viewport);
+                let page = self.transcript_viewport.saturating_sub(1).max(1);
+                if !self.transcript_auto_follow {
+                    self.transcript_scroll = (self.transcript_scroll + page).min(max_scroll);
+                    if self.transcript_scroll >= max_scroll {
+                        self.transcript_auto_follow = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn close_completion_for_edit(&mut self) {
+        self.completion = None;
+        self.notice = None;
+        self.history_index = None;
+    }
+
+    fn submit(&mut self, snapshot: &UiSnapshot) -> Option<UiAction> {
+        let text = self.input.text();
+        let consent_active = snapshot.consent.is_some();
+        if !consent_active && text.trim().is_empty() {
+            self.input.clear();
+            self.completion = None;
+            self.notice = None;
+            self.history_index = None;
+            return None;
+        }
+        if !consent_active {
+            let entry = text.trim().to_string();
+            if self.history.last().map(String::as_str) != Some(entry.as_str()) {
+                self.history.push(entry);
+                if self.history.len() > 200 {
+                    self.history.remove(0);
+                }
+            }
+        }
+        self.input.clear();
+        self.completion = None;
+        self.notice = None;
+        self.history_index = None;
+        self.history_draft.clear();
+        Some(UiAction::submit(text))
+    }
+
+    fn history_up(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        match self.history_index {
+            None => {
+                self.history_draft = self.input.text();
+                let last = self.history.len() - 1;
+                self.history_index = Some(last);
+                self.input.set_text(&self.history[last]);
+            }
+            Some(0) => {}
+            Some(index) => {
+                self.history_index = Some(index - 1);
+                self.input.set_text(&self.history[index - 1]);
+            }
+        }
+    }
+
+    fn history_down(&mut self) {
+        match self.history_index {
+            None => {}
+            Some(index) if index + 1 < self.history.len() => {
+                self.history_index = Some(index + 1);
+                self.input.set_text(&self.history[index + 1]);
+            }
+            Some(_) => {
+                self.history_index = None;
+                let draft = std::mem::take(&mut self.history_draft);
+                self.input.set_text(&draft);
+            }
+        }
+    }
+
+    fn handle_tab(&mut self, snapshot: &UiSnapshot, backwards: bool) {
+        if let Some(menu) = self.completion.as_mut() {
+            if !menu.candidates.is_empty() {
+                menu.selected = if backwards {
+                    (menu.selected + menu.candidates.len() - 1) % menu.candidates.len()
+                } else {
+                    (menu.selected + 1) % menu.candidates.len()
+                };
+            }
+            self.notice = None;
+            return;
+        }
+
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let result = compute_completions(
+            &self.input.text(),
+            self.input.cursor,
+            &snapshot.commands,
+            &cwd,
+        );
+        if result.candidates.is_empty() {
+            self.notice = Some("No completions".to_string());
+            return;
+        }
+        if result.candidates.len() == 1 {
+            self.apply_candidate(&result.candidates[0], result.token_start, result.token_end);
+            return;
+        }
+
+        let prefix = longest_common_prefix(&result.candidates);
+        let current_token: String = self
+            .input
+            .chars
+            .get(result.token_start..result.token_end)
+            .map(|slice| slice.iter().collect())
+            .unwrap_or_default();
+        self.notice = None;
+        if prefix.chars().count() > current_token.chars().count() {
+            let (chars, cursor) =
+                apply_replacement(&self.input.chars, result.token_start, result.token_end, &prefix);
+            self.input.chars = chars;
+            self.input.cursor = cursor;
+            let next = compute_completions(
+                &self.input.text(),
+                self.input.cursor,
+                &snapshot.commands,
+                &cwd,
+            );
+            if next.candidates.is_empty() {
+                self.completion = None;
+            } else {
+                self.completion = Some(CompletionMenu {
+                    token_start: next.token_start,
+                    token_end: next.token_end,
+                    candidates: next.candidates,
+                    selected: 0,
+                });
+            }
+        } else {
+            self.completion = Some(CompletionMenu {
+                token_start: result.token_start,
+                token_end: result.token_end,
+                candidates: result.candidates,
+                selected: 0,
+            });
+        }
+        self.history_index = None;
+    }
+
+    fn apply_selected_completion(&mut self) {
+        let Some(menu) = self.completion.clone() else {
+            return;
+        };
+        if let Some(candidate) = menu.candidates.get(menu.selected).cloned() {
+            self.apply_candidate(&candidate, menu.token_start, menu.token_end);
+        } else {
+            self.completion = None;
+        }
+    }
+
+    fn apply_candidate(&mut self, candidate: &CompletionCandidate, start: usize, end: usize) {
+        let (mut chars, cursor) =
+            apply_replacement(&self.input.chars, start, end, &candidate.replacement);
+        let mut cursor = cursor;
+        let suffix = completion_suffix(candidate.kind);
+        if !suffix.is_empty() && cursor == chars.len() {
+            for ch in suffix.chars() {
+                chars.push(ch);
+                cursor += 1;
+            }
+        }
+        self.input.chars = chars;
+        self.input.cursor = cursor;
+        self.completion = None;
+        self.notice = None;
+        self.history_index = None;
+    }
+
+    fn render(&mut self, frame: &mut Frame, snapshot: &UiSnapshot) {
+        let area = frame.area();
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        if area.height < 6 {
+            let text = "microtui: terminal too small";
+            frame.render_widget(
+                Paragraph::new(text),
+                Rect::new(area.x, area.y, area.width, 1),
+            );
+            return;
+        }
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(4),
+        ])
+        .split(area);
+        let header_area = chunks[0];
+        let body_area = chunks[1];
+        let input_area = chunks[2];
+
+        self.render_header(frame, header_area, snapshot);
+
+        if body_area.width >= 92 {
+            let body = Layout::horizontal([
+                Constraint::Percentage(68),
+                Constraint::Percentage(32),
+            ])
+            .split(body_area);
+            self.render_transcript(frame, body[0], snapshot);
+            let sidebar = Layout::vertical([
+                Constraint::Percentage(55),
+                Constraint::Percentage(45),
+            ])
+            .split(body[1]);
+            self.render_plugins(frame, sidebar[0], snapshot);
+            self.render_logs(frame, sidebar[1], snapshot);
+        } else {
+            self.render_transcript(frame, body_area, snapshot);
+        }
+
+        self.render_input(frame, input_area, snapshot);
+
+        if snapshot.consent.is_none() {
+            if let Some(menu) = self.completion.as_ref() {
+                self.render_completion(frame, area, input_area, menu);
+            }
+        }
+        if let Some(card) = snapshot.consent.as_ref() {
+            self.render_consent(frame, area, card);
+        }
+    }
+
+    fn render_header(&self, frame: &mut Frame, area: Rect, snapshot: &UiSnapshot) {
+        let active_with_file = snapshot.files.iter().filter(|file| file.active).count();
+        let active = active_with_file + snapshot.active_without_file.len();
+        let pending = snapshot
+            .files
+            .iter()
+            .filter(|file| file.decision == UiDecision::Pending)
+            .count();
+        let invalid = snapshot.invalid_files.len();
+        let left = format!(
+            " Microchat #{} │ {} active · {} plugin file{} · {} pending · {} invalid ",
+            snapshot.session_id,
+            active,
+            snapshot.files.len(),
+            if snapshot.files.len() == 1 { "" } else { "s" },
+            pending,
+            invalid
+        );
+        let right = format!(" {} ", snapshot.plugins_dir);
+        let width = area.width as usize;
+        let left = truncate_to_width(&left, width);
+        let left_width = str_width(&left);
+        let mut line = left;
+        if left_width + 1 < width {
+            let remaining = width - left_width;
+            let right_text = truncate_to_width(&right, remaining.saturating_sub(1));
+            let right_width = str_width(&right_text);
+            let spaces = remaining.saturating_sub(right_width).max(1);
+            line.push_str(&" ".repeat(spaces));
+            line.push_str(&right_text);
+            if str_width(&line) > width {
+                line = truncate_to_width(&line, width);
+            }
+        }
+        let style = Style::default()
+            .fg(Color::White)
+            .bg(Color::Rgb(22, 58, 82))
+            .add_modifier(Modifier::BOLD);
+        frame.render_widget(Block::new().style(style), area);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(line, style))),
+            area,
+        );
+    }
+
+    fn render_transcript(&mut self, frame: &mut Frame, area: Rect, snapshot: &UiSnapshot) {
+        let block = Block::new()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::DarkGray))
+            .title(" Chat & Output ")
+            .title_style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            );
+        let inner = block.inner(area);
+        let width = inner.width as usize;
+        let mut lines: Vec<Line> = Vec::new();
+        for entry in &snapshot.transcript {
+            let style = transcript_style(entry.kind);
+            for wrapped in wrap_text(&entry.text, width) {
+                lines.push(Line::from(Span::styled(wrapped, style)));
+            }
+        }
+        if lines.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "No output yet. Type /help or a message.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        let total = lines.len();
+        let viewport = inner.height as usize;
+        self.transcript_total = total;
+        self.transcript_viewport = viewport;
+        let max_scroll = total.saturating_sub(viewport);
+        if self.transcript_auto_follow {
+            self.transcript_scroll = max_scroll;
+        } else if self.transcript_scroll >= max_scroll {
+            self.transcript_scroll = max_scroll;
+            self.transcript_auto_follow = true;
+        }
+        let title = if self.transcript_auto_follow || max_scroll == 0 {
+            " Chat & Output ".to_string()
+        } else {
+            format!(" Chat & Output {}/{} ", self.transcript_scroll + 1, max_scroll + 1)
+        };
+        let block = block.title(title);
+        let scroll = self.transcript_scroll.min(u16::MAX as usize) as u16;
+        frame.render_widget(
+            Paragraph::new(lines).block(block).scroll((scroll, 0)),
+            area,
+        );
+    }
+
+    fn render_plugins(&self, frame: &mut Frame, area: Rect, snapshot: &UiSnapshot) {
+        let block = Block::new()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::DarkGray))
+            .title(" Plugins ")
+            .title_style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            );
+        let mut items: Vec<ListItem> = Vec::new();
+        for file in &snapshot.files {
+            let (marker, color, status) = if file.active {
+                ("●", Color::LightGreen, "active".to_string())
+            } else if file.identity_disabled {
+                ("○", Color::DarkGray, "disabled".to_string())
+            } else {
+                match file.decision {
+                    UiDecision::Pending => ("?", Color::Yellow, "needs consent".to_string()),
+                    UiDecision::Denied => ("✕", Color::LightRed, "denied".to_string()),
+                    UiDecision::Approved => ("○", Color::Blue, "approved".to_string()),
+                }
+            };
+            let mut text = format!(" {} {} {} — {}", marker, file.identity, file.version, status);
+            if file.load_error.is_some() {
+                text.push_str(" · load error");
+            }
+            items.push(ListItem::new(Line::from(Span::styled(
+                text,
+                Style::default().fg(color),
+            ))));
+        }
+        for active in &snapshot.active_without_file {
+            items.push(ListItem::new(Line::from(Span::styled(
+                format!(
+                    " ● {} {} — running ({})",
+                    active.identity, active.version, active.source
+                ),
+                Style::default().fg(Color::Yellow),
+            ))));
+        }
+        for invalid in &snapshot.invalid_files {
+            let name = invalid
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or(invalid.path.as_str());
+            items.push(ListItem::new(Line::from(Span::styled(
+                format!(" ! {}: {}", name, invalid.error),
+                Style::default().fg(Color::LightRed),
+            ))));
+        }
+        if items.is_empty() {
+            items.push(ListItem::new(Line::from(Span::styled(
+                " No plugins discovered.",
+                Style::default().fg(Color::DarkGray),
+            ))));
+        }
+        frame.render_widget(List::new(items).block(block), area);
+    }
+
+    fn render_logs(&self, frame: &mut Frame, area: Rect, snapshot: &UiSnapshot) {
+        let block = Block::new()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::DarkGray))
+            .title(" Host logs ")
+            .title_style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            );
+        let inner = block.inner(area);
+        let width = inner.width as usize;
+        let mut lines: Vec<Line> = Vec::new();
+        for log in &snapshot.logs {
+            let color = if log.level >= 3 {
+                Color::LightRed
+            } else if log.level == 2 {
+                Color::Yellow
+            } else {
+                Color::DarkGray
+            };
+            let text = format!("[{}] {}", log.plugin, log.message);
+            for wrapped in wrap_text(&text, width) {
+                lines.push(Line::from(Span::styled(
+                    wrapped,
+                    Style::default().fg(color),
+                )));
+            }
+        }
+        if lines.is_empty() {
+            lines.push(Line::from(Span::styled(
+                " (no host logs)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        let max_lines = inner.height as usize;
+        if lines.len() > max_lines {
+            lines = lines.split_off(lines.len() - max_lines);
+        }
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+    }
+
+    fn render_input(&self, frame: &mut Frame, area: Rect, snapshot: &UiSnapshot) {
+        let consent_active = snapshot.consent.is_some();
+        let border_style = if consent_active {
+            Style::default().fg(Color::Yellow)
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        let block = Block::new()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(border_style)
+            .title(if consent_active {
+                " Consent answer "
+            } else {
+                " Message / command "
+            })
+            .title_style(
+                Style::default()
+                    .fg(if consent_active {
+                        Color::Yellow
+                    } else {
+                        Color::Cyan
+                    })
+                    .add_modifier(Modifier::BOLD),
+            );
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+        if consent_active {
+            let hint = "Answer the plugin consent card above: y / n / Enter for later";
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    truncate_to_width(hint, inner.width as usize),
+                    Style::default().fg(Color::DarkGray),
+                ))),
+                Rect::new(inner.x, inner.y, inner.width, 1),
+            );
+            return;
+        }
+
+        if let Some((x, y)) = render_input_line(
+            frame,
+            inner.x,
+            inner.y,
+            inner.width,
+            "> ",
+            &self.input,
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ) {
+            frame.set_cursor_position(Position::new(x, y));
+        }
+        if inner.height >= 2 {
+            let (hint, style) = if self.confirm_exit {
+                (
+                    "Exit microchat? Press Ctrl-C or Ctrl-D again to exit, Esc to cancel.",
+                    Style::default()
+                        .fg(Color::LightYellow)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else if let Some(notice) = &self.notice {
+                (notice.as_str(), Style::default().fg(Color::Yellow))
+            } else {
+                (INPUT_HINT, Style::default().fg(Color::DarkGray))
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    truncate_to_width(hint, inner.width as usize),
+                    style,
+                ))),
+                Rect::new(inner.x, inner.y + 1, inner.width, 1),
+            );
+        }
+    }
+
+    fn render_completion(
+        &self,
+        frame: &mut Frame,
+        screen: Rect,
+        input_area: Rect,
+        menu: &CompletionMenu,
+    ) {
+        if menu.candidates.is_empty() || input_area.y <= screen.y + 1 {
+            return;
+        }
+        let max_visible = 8usize;
+        let visible = menu.candidates.len().min(max_visible);
+        let max_width = menu
+            .candidates
+            .iter()
+            .map(|candidate| str_width(&candidate.display) + str_width(&candidate.description) + 6)
+            .max()
+            .unwrap_or(24);
+        let width = (max_width as u16 + 2)
+            .min(screen.width.saturating_sub(4))
+            .max(20.min(screen.width));
+        let max_height = input_area.y.saturating_sub(screen.y + 1);
+        let height = (visible as u16 + 2).min(max_height).max(3.min(max_height));
+        if height < 3 {
+            return;
+        }
+        let x = input_area.x.min(screen.x + screen.width.saturating_sub(width));
+        let y = input_area.y.saturating_sub(height).max(screen.y + 1);
+        let popup = Rect::new(x, y, width, height);
+
+        let block = Block::new()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::Cyan))
+            .title(" Completions ")
+            .title_style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            );
+        let inner_width = block.inner(popup).width as usize;
+        let start = if menu.selected >= visible {
+            menu.selected + 1 - visible
+        } else {
+            0
+        };
+        let mut items: Vec<ListItem> = Vec::new();
+        let text_width = inner_width.saturating_sub(3);
+        for candidate in menu.candidates.iter().skip(start).take(visible) {
+            let kind_color = match candidate.kind {
+                CompletionKind::Command => Color::Yellow,
+                CompletionKind::Directory => Color::Cyan,
+                CompletionKind::File => Color::LightGreen,
+            };
+            let display = truncate_to_width(&candidate.display, text_width);
+            let used = str_width(&display);
+            let desc_width = text_width.saturating_sub(used + 2);
+            let description = if desc_width > 0 {
+                truncate_to_width(&candidate.description, desc_width)
+            } else {
+                String::new()
+            };
+            let mut spans = vec![Span::styled(
+                display,
+                Style::default()
+                    .fg(kind_color)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if !description.is_empty() {
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled(
+                    description,
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            items.push(ListItem::new(Line::from(spans)));
+        }
+        let list = List::new(items)
+            .block(block)
+            .highlight_style(
+                Style::default()
+                    .bg(Color::Rgb(38, 74, 96))
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("▶ ");
+        let mut state = ListState::default();
+        state.select(Some(menu.selected.saturating_sub(start)));
+        frame.render_widget(Clear, popup);
+        frame.render_stateful_widget(list, popup, &mut state);
+    }
+
+    fn render_consent(&self, frame: &mut Frame, screen: Rect, card: &UiConsentCard) {
+        let width = 76u16.min(screen.width.saturating_sub(4));
+        let height = 14u16.min(screen.height.saturating_sub(2));
+        if width < 16 || height < 7 {
+            return;
+        }
+        let x = screen.x + (screen.width - width) / 2;
+        let y = screen.y + (screen.height - height) / 2;
+        let modal = Rect::new(x, y, width, height);
+        let block = Block::new()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Double)
+            .border_style(Style::default().fg(Color::Yellow))
+            .title(" Plugin consent required ")
+            .title_style(
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .style(Style::default().bg(Color::Rgb(18, 22, 30)));
+        let inner = block.inner(modal);
+        frame.render_widget(Clear, modal);
+        frame.render_widget(block, modal);
+        if inner.width == 0 || inner.height < 4 {
+            return;
+        }
+
+        let prompt_y = inner.y + inner.height - 2;
+        let input_y = inner.y + inner.height - 1;
+        let fields_height = prompt_y.saturating_sub(inner.y) as usize;
+        let width_chars = inner.width as usize;
+        let mut lines: Vec<Line> = Vec::new();
+        lines.push(Line::from(Span::styled(
+            format!("{} {}", card.identity, card.version),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if !card.description.is_empty() {
+            for wrapped in wrap_text(&card.description, width_chars) {
+                lines.push(Line::from(Span::styled(
+                    wrapped,
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+        }
+        for field in [
+            format!("path: {}", card.path),
+            format!("hash: {}", card.hash),
+            format!("provides: {}", card.provided),
+            format!("requests: {}", card.requested),
+        ] {
+            for wrapped in wrap_text(&field, width_chars) {
+                lines.push(Line::from(Span::styled(
+                    wrapped,
+                    Style::default().fg(Color::Cyan),
+                )));
+            }
+        }
+        if lines.len() > fields_height {
+            lines.truncate(fields_height);
+        }
+        frame.render_widget(
+            Paragraph::new(lines),
+            Rect::new(
+                inner.x,
+                inner.y,
+                inner.width,
+                fields_height.min(u16::MAX as usize) as u16,
+            ),
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_to_width(CONSENT_PROMPT, width_chars),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ))),
+            Rect::new(inner.x, prompt_y, inner.width, 1),
+        );
+        if let Some((cursor_x, cursor_y)) = render_input_line(
+            frame,
+            inner.x,
+            input_y,
+            inner.width,
+            "> ",
+            &self.input,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ) {
+            frame.set_cursor_position(Position::new(cursor_x, cursor_y));
+        }
+    }
+}
+
+fn render_input_line(
+    frame: &mut Frame,
+    x: u16,
+    y: u16,
+    width: u16,
+    prompt: &str,
+    input: &LineInput,
+    prompt_style: Style,
+) -> Option<(u16, u16)> {
+    if width == 0 {
+        return None;
+    }
+    let prompt_width = str_width(prompt) as u16;
+    let width_usize = width as usize;
+    if width_usize <= prompt_width as usize {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_to_width(prompt, width_usize),
+                prompt_style,
+            ))),
+            Rect::new(x, y, width, 1),
+        );
+        return None;
+    }
+    let available = width_usize - prompt_width as usize;
+    let cursor = input.cursor.min(input.chars.len());
+    let mut start = 0usize;
+    while start < cursor {
+        let before_cursor: usize = input.chars[start..cursor]
+            .iter()
+            .map(|ch| char_width(*ch))
+            .sum();
+        if before_cursor + 1 <= available {
+            break;
+        }
+        start += 1;
+    }
+    let before_cursor: usize = input.chars[start..cursor]
+        .iter()
+        .map(|ch| char_width(*ch))
+        .sum();
+    let tail: String = input.chars[start..].iter().collect();
+    let line = Line::from(vec![
+        Span::styled(prompt, prompt_style),
+        Span::raw(tail),
+    ]);
+    frame.render_widget(Paragraph::new(line), Rect::new(x, y, width, 1));
+    let cursor_col = (prompt_width as usize + before_cursor)
+        .min(width_usize.saturating_sub(1)) as u16;
+    Some((x + cursor_col, y))
+}
+
+fn transcript_style(kind: UiTranscriptKind) -> Style {
+    match kind {
+        UiTranscriptKind::Info => Style::default().fg(Color::Reset),
+        UiTranscriptKind::Error => Style::default().fg(Color::LightRed),
+        UiTranscriptKind::Command => Style::default().fg(Color::Cyan),
+        UiTranscriptKind::ChatUser => Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+        UiTranscriptKind::ChatPlugin => Style::default().fg(Color::LightGreen),
+        UiTranscriptKind::Consent => Style::default().fg(Color::LightMagenta),
+    }
+}
+
+fn char_width(ch: char) -> usize {
+    if ch == '\t' {
+        4
+    } else if ch.is_control() {
+        0
+    } else {
+        UnicodeWidthChar::width(ch).unwrap_or(0)
+    }
+}
+
+fn str_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
+fn truncate_to_width(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let w = char_width(ch);
+        if used + w > width {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out
+}
+
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![String::new()];
+    }
+    let text = text.replace('\t', "    ");
+    let mut out = Vec::new();
+    for segment in text.split('\n') {
+        if segment.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut used = 0usize;
+        for ch in segment.chars() {
+            let w = char_width(ch);
+            if w == 0 {
+                current.push(ch);
+                continue;
+            }
+            if used + w > width && !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            current.push(ch);
+            used += w;
+            if used > width {
+                out.push(std::mem::take(&mut current));
+                used = 0;
+            }
+        }
+        if !current.is_empty() || segment.is_empty() {
+            out.push(current);
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+fn sanitize_paste(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '\r' | '\n' | '\t' => out.push(' '),
+            ch if ch.is_control() => {}
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_and_truncates_by_display_width() {
+        assert_eq!(wrap_text("abc", 2), vec!["ab", "c"]);
+        assert_eq!(truncate_to_width("abcdef", 3), "abc");
+        assert_eq!(sanitize_paste("a\nb\tc"), "a b c");
+    }
+
+    #[test]
+    fn input_line_scrolls_long_input_to_keep_cursor_visible() {
+        let mut input = LineInput::new();
+        input.set_text("abcdefghij");
+        assert_eq!(input.cursor, 10);
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(12, 3)).expect("test terminal");
+        let mut cursor = None;
+        terminal
+            .draw(|frame| {
+                cursor = render_input_line(
+                    frame,
+                    0,
+                    0,
+                    10,
+                    "> ",
+                    &input,
+                    Style::default(),
+                );
+            })
+            .unwrap();
+        let (x, y) = cursor.expect("cursor");
+        assert_eq!(y, 0);
+        assert!(x <= 9);
+    }
+
+    #[test]
+    fn renders_dashboard_and_consent_modal_without_panicking() {
+        let mut snapshot = UiSnapshot {
+            plugins_dir: "plugins".into(),
+            data_dir: "microchat-data".into(),
+            session_id: 7,
+            commands: vec![microchat_sdk::UiCommandInfo {
+                name: "/help".into(),
+                args: String::new(),
+                description: "show this help".into(),
+            }],
+            files: vec![microchat_sdk::UiFileInfo {
+                path: "plugins/libmicrochat_microtui.so".into(),
+                identity: "microchat.microtui".into(),
+                version: "0.1.0".into(),
+                description: "Rich terminal interface".into(),
+                hash: "abc123".into(),
+                provided: "ui.shell".into(),
+                requested: "(none)".into(),
+                decision: UiDecision::Approved,
+                identity_disabled: false,
+                active: true,
+                load_error: None,
+            }],
+            invalid_files: Vec::new(),
+            active_without_file: Vec::new(),
+            logs: vec![microchat_sdk::UiLogInfo {
+                plugin: "microchat.microtui".into(),
+                level: 1,
+                message: "initialized".into(),
+            }],
+            consent: None,
+            transcript: vec![microchat_sdk::UiTranscriptEntry::new(
+                UiTranscriptKind::Info,
+                "Microchat ready. Type /help for commands.",
+            )],
+        };
+        let mut app = App::new();
+        app.completion = Some(CompletionMenu {
+            token_start: 0,
+            token_end: 2,
+            candidates: vec![
+                CompletionCandidate {
+                    replacement: "Cargo.toml".into(),
+                    display: "Cargo.toml".into(),
+                    description: "file".into(),
+                    kind: CompletionKind::File,
+                },
+                CompletionCandidate {
+                    replacement: "Cargo.lock".into(),
+                    display: "Cargo.lock".into(),
+                    description: "file".into(),
+                    kind: CompletionKind::File,
+                },
+            ],
+            selected: 1,
+        });
+
+        for (width, height) in [(120, 30), (70, 18), (30, 8)] {
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                .expect("test terminal");
+            terminal
+                .draw(|frame| app.render(frame, &snapshot))
+                .unwrap();
+        }
+
+        snapshot.consent = Some(UiConsentCard {
+            identity: "microchat.pending".into(),
+            version: "0.1.0".into(),
+            description: "A pending plugin".into(),
+            path: "plugins/pending.so".into(),
+            hash: "0123456789abcdef".into(),
+            provided: "chat.message".into(),
+            requested: "model.call".into(),
+        });
+        app.sync_consent(&snapshot);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| app.render(frame, &snapshot))
+            .unwrap();
+    }
+}

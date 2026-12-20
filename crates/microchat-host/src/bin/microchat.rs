@@ -1,8 +1,13 @@
-use microchat_api::format_bits;
-use microchat_host::{
-    ConsentStatus, DeleteOutcome, FsEvent, Manager, ManagerConfig, PluginFileView, SourceStatus,
+use microchat_api::{
+    decode_ui_action, encode_ui_snapshot, UiActionKind, UiTranscriptEntry, CAP_UI_SHELL,
+    METHOD_UI_TICK, STATUS_CANCELLED,
 };
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use microchat_host::shell::{
+    active_ui_plugin, command_usage, completion_eligible, completion_matches, consent_card_lines,
+    startup_lines, ShellSession,
+};
+use microchat_host::{FsEvent, Manager, ManagerConfig, PluginFileView};
+use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -11,65 +16,6 @@ use std::thread;
 use std::time::Duration;
 
 const CONSENT_PROMPT: &str = "Accept [y] / Deny [n] / later [Enter]: ";
-
-struct CommandSpec {
-    name: &'static str,
-    args: &'static str,
-    description: &'static str,
-}
-
-const COMMANDS: &[CommandSpec] = &[
-    CommandSpec {
-        name: "/help",
-        args: "",
-        description: "show this help",
-    },
-    CommandSpec {
-        name: "/plugins",
-        args: "",
-        description: "show plugin files and status",
-    },
-    CommandSpec {
-        name: "/scan",
-        args: "",
-        description: "rescan the plugins directory",
-    },
-    CommandSpec {
-        name: "/accept",
-        args: "<name|hash>",
-        description: "approve a plugin file",
-    },
-    CommandSpec {
-        name: "/deny",
-        args: "<name|hash>",
-        description: "deny a plugin file",
-    },
-    CommandSpec {
-        name: "/enable",
-        args: "<name>",
-        description: "enable a plugin",
-    },
-    CommandSpec {
-        name: "/disable",
-        args: "<name>",
-        description: "disable and unload a plugin",
-    },
-    CommandSpec {
-        name: "/delete",
-        args: "<name>",
-        description: "disable and delete a plugin file",
-    },
-    CommandSpec {
-        name: "/logs",
-        args: "",
-        description: "show host logs",
-    },
-    CommandSpec {
-        name: "/quit",
-        args: "",
-        description: "exit",
-    },
-];
 
 #[derive(Clone, Copy)]
 enum Key {
@@ -85,7 +31,6 @@ enum Key {
 enum UiEvent {
     Line(Option<String>),
     Fs(FsEvent),
-    Key(Key),
 }
 
 struct TerminalGuard {
@@ -133,39 +78,11 @@ fn usage() {
          \n\
          Plain text at the prompt goes to enabled chat plugins.\n\
          Type /help at the prompt for host commands.\n\
-         The host kernel owns only plugin consent/management and routing.\n\
+         When an enabled ui.shell plugin is active in an interactive terminal,\n\
+         microchat opens it instead of the plain prompt.\n\
+         The host kernel owns plugin consent/management and routing.\n\
          Chat and other user features are plugins."
     );
-}
-
-fn command_usage(spec: &CommandSpec) -> String {
-    if spec.args.is_empty() {
-        spec.name.to_string()
-    } else {
-        format!("{} {}", spec.name, spec.args)
-    }
-}
-
-fn print_help() {
-    println!("Commands:");
-    for spec in COMMANDS {
-        println!("  {:<24} {}", command_usage(spec), spec.description);
-    }
-    println!("Plain text is sent to enabled chat plugins.");
-}
-
-fn completion_eligible(buffer: &str) -> bool {
-    buffer.starts_with('/') && !buffer.chars().any(char::is_whitespace)
-}
-
-fn completion_matches(buffer: &str) -> Vec<&'static CommandSpec> {
-    if !completion_eligible(buffer) {
-        return Vec::new();
-    }
-    COMMANDS
-        .iter()
-        .filter(|spec| spec.name.starts_with(buffer))
-        .collect()
 }
 
 fn display_width(text: &str) -> usize {
@@ -370,23 +287,6 @@ fn next_tty_key(pending: &mut VecDeque<u8>) -> Option<Key> {
     }
 }
 
-fn tty_input_loop(tx: mpsc::Sender<UiEvent>) {
-    let mut pending = VecDeque::new();
-    loop {
-        match next_tty_key(&mut pending) {
-            Some(key) => {
-                if tx.send(UiEvent::Key(key)).is_err() {
-                    break;
-                }
-            }
-            None => {
-                let _ = tx.send(UiEvent::Line(None));
-                break;
-            }
-        }
-    }
-}
-
 fn line_input_loop(tx: mpsc::Sender<UiEvent>) {
     let stdin = io::stdin();
     let mut reader = stdin.lock();
@@ -412,30 +312,15 @@ fn line_input_loop(tx: mpsc::Sender<UiEvent>) {
 }
 
 fn print_consent_card(file: &PluginFileView) {
-    println!("--- Plugin consent ---");
-    println!("{} {}", file.identity, file.version);
-    if !file.description.is_empty() {
-        println!("{}", file.description);
+    for line in consent_card_lines(file) {
+        println!("{line}");
     }
-    println!("path: {}", file.path.display());
-    println!("hash: {}", file.hash);
-    println!("provides: {}", format_bits(file.provided, false));
-    println!("requests: {}", format_bits(file.requested, true));
 }
 
-fn activate_next_card(
-    queue: &mut VecDeque<PluginFileView>,
-    current: &mut Option<PluginFileView>,
-) -> bool {
-    if current.is_some() {
-        return false;
+fn print_entries(entries: &[UiTranscriptEntry]) {
+    for entry in entries {
+        println!("{}", entry.text);
     }
-    let Some(file) = queue.pop_front() else {
-        return false;
-    };
-    print_consent_card(&file);
-    *current = Some(file);
-    true
 }
 
 fn render_pipe_prompt(consent_active: bool) {
@@ -447,586 +332,375 @@ fn render_pipe_prompt(consent_active: bool) {
     let _ = io::stdout().flush();
 }
 
-fn short_hash(hash: &str) -> &str {
-    let end = hash.len().min(8);
-    &hash[..end]
+fn card_key(shell: &ShellSession) -> Option<String> {
+    shell.consent_card_key().map(str::to_string)
 }
 
-fn describe_file(file: &PluginFileView) -> String {
-    format!(
-        "{} {} [{}]",
-        file.identity,
-        file.version,
-        short_hash(&file.hash)
-    )
-}
-
-fn summarize_files(files: &[&PluginFileView]) -> String {
-    files
-        .iter()
-        .map(|file| describe_file(file))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn resolve_file(manager: &Manager, selector: &str) -> Result<PluginFileView, String> {
-    let selector = selector.trim();
-    if selector.is_empty() {
-        return Err("missing plugin name or hash".into());
-    }
-    let files = manager.plugin_files();
-    if let Some(file) = files.iter().find(|file| file.hash == selector) {
-        return Ok(file.clone());
-    }
-    let exact: Vec<_> = files
-        .iter()
-        .filter(|file| file.identity == selector)
-        .collect();
-    if exact.len() == 1 {
-        return Ok(exact[0].clone());
-    }
-    if exact.len() > 1 {
-        return Err(format!(
-            "ambiguous plugin '{}': {}",
-            selector,
-            summarize_files(&exact)
-        ));
-    }
-    let matches: Vec<_> = files
-        .iter()
-        .filter(|file| file.hash.starts_with(selector) || file.identity.contains(selector))
-        .collect();
-    match matches.len() {
-        0 => Err(format!("no plugin file matches '{selector}'")),
-        1 => Ok(matches[0].clone()),
-        _ => Err(format!(
-            "ambiguous plugin '{}': {}",
-            selector,
-            summarize_files(&matches)
-        )),
-    }
-}
-
-fn resolve_identity(manager: &Manager, selector: &str) -> Result<String, String> {
-    let selector = selector.trim();
-    if selector.is_empty() {
-        return Err("missing plugin name".into());
-    }
-    let mut identities = BTreeSet::new();
-    for file in manager.plugin_files() {
-        identities.insert(file.identity);
-    }
-    for active in manager.active_plugins() {
-        identities.insert(active.identity);
-    }
-    if identities.contains(selector) {
-        return Ok(selector.to_string());
-    }
-    let matches: Vec<_> = identities
-        .iter()
-        .filter(|identity| identity.contains(selector))
-        .cloned()
-        .collect();
-    match matches.len() {
-        0 => Err(format!("no plugin matches '{selector}'")),
-        1 => Ok(matches[0].clone()),
-        _ => Err(format!(
-            "ambiguous plugin '{}': {}",
-            selector,
-            matches.join(", ")
-        )),
-    }
-}
-
-fn print_plugins(manager: &Manager) {
-    let files = manager.plugin_files();
-    if files.is_empty() {
-        println!("No plugin files in {}.", manager.plugins_dir().display());
-    } else {
-        println!("Plugins ({}):", files.len());
-        for file in &files {
-            let decision = match file.decision {
-                ConsentStatus::Pending => "needs consent",
-                ConsentStatus::Approved => "approved",
-                ConsentStatus::Denied => "denied",
-            };
-            let mut state = vec![decision];
-            if file.identity_disabled {
-                state.push("disabled");
-            }
-            if file.active {
-                state.push("active");
-            }
-            println!(
-                "  {} {} — {}",
-                file.identity,
-                file.version,
-                state.join(", ")
-            );
-            if let Some(error) = &file.load_error {
-                println!("    load error: {error}");
-            }
-        }
-    }
-    let invalid = manager.invalid_files();
-    if !invalid.is_empty() {
-        println!("Invalid plugin files ({}):", invalid.len());
-        for bad in &invalid {
-            println!("  {}: {}", bad.path.display(), bad.error);
-        }
-    }
-    let active_without_file: Vec<_> = manager
-        .active_plugins()
-        .into_iter()
-        .filter(|active| {
-            !files
-                .iter()
-                .any(|file| file.path == active.path && file.hash == active.hash)
-        })
-        .collect();
-    if !active_without_file.is_empty() {
-        println!(
-            "Running plugins without a current file ({}):",
-            active_without_file.len()
-        );
-        for active in &active_without_file {
-            let source = match active.source {
-                SourceStatus::Present => "source present",
-                SourceStatus::Missing => "source file missing",
-                SourceStatus::Replaced => "source file replaced by another version",
-            };
-            println!(
-                "  {} {} — running; {}",
-                active.identity, active.version, source
-            );
+fn print_new_consent_card(shell: &ShellSession, before: Option<String>, after: Option<String>) {
+    if before != after {
+        if let Some(card) = shell.current_consent() {
+            print_consent_card(card);
         }
     }
 }
 
-fn print_logs(manager: &Manager) {
-    let logs = manager.logs();
-    if logs.is_empty() {
-        println!("(no host logs)");
-    } else {
-        for log in logs {
-            println!("[{}] level {}: {}", log.plugin, log.level, log.message);
-        }
-    }
+fn interactive_stdin() -> bool {
+    unsafe { libc::isatty(libc::STDIN_FILENO) == 1 }
 }
 
-fn print_delete_outcome(outcome: DeleteOutcome) {
-    match outcome {
-        DeleteOutcome::Deleted(path) => println!("deleted {}", path.display()),
-        DeleteOutcome::AlreadyMissing(path) => {
-            println!("source already missing: {}", path.display());
-        }
-        DeleteOutcome::SkippedReplaced {
-            path,
-            expected_hash,
-            found_hash,
-        } => println!(
-            "did not delete {}: file now contains hash {} (disabled version was {})",
-            path.display(),
-            found_hash,
-            expected_hash
-        ),
-        DeleteOutcome::DeleteFailed { path, error } => {
-            println!(
-                "plugin disabled and unloaded, but deleting {} failed: {error}",
-                path.display()
-            );
-        }
-        DeleteOutcome::NoSource => {
-            println!("plugin disabled; no source file found to delete");
-        }
-    }
+fn interactive_tui_terminal() -> bool {
+    unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 }
 }
 
-fn accept_file(manager: &Manager, file: &PluginFileView) {
-    match manager.accept_hash(&file.hash) {
-        Ok(()) => match manager
-            .plugin_files()
-            .into_iter()
-            .find(|current| current.hash == file.hash)
-        {
-            Some(current) if current.load_error.is_some() => println!(
-                "Accepted {} {}, but it failed to load; see /plugins.",
-                file.identity, file.version
-            ),
-            Some(current) if current.identity_disabled => println!(
-                "Accepted {} {}; plugin remains disabled (use /enable {}).",
-                file.identity, file.version, file.identity
-            ),
-            Some(current) if current.active => {
-                println!("Accepted {} {} (active).", file.identity, file.version);
-            }
-            _ => println!("Accepted {} {}.", file.identity, file.version),
-        },
-        Err(error) => println!("accept failed: {error}"),
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CliOutcome {
+    Finished,
+    UiAvailable,
 }
 
-fn deny_file(manager: &Manager, file: &PluginFileView) {
-    match manager.deny_hash(&file.hash) {
-        Ok(()) => {
-            let older_active = manager
-                .active_plugins()
-                .iter()
-                .any(|active| active.identity == file.identity);
-            if older_active {
-                println!(
-                    "Denied {} {} (existing active version remains running).",
-                    file.identity, file.version
-                );
-            } else {
-                println!("Denied {} {}.", file.identity, file.version);
-            }
-        }
-        Err(error) => println!("deny failed: {error}"),
-    }
-}
-
-fn enable_identity(manager: &Manager, identity: &str) {
-    match manager.enable_identity(identity) {
-        Ok(()) => {
-            if manager
-                .active_plugins()
-                .iter()
-                .any(|active| active.identity == identity)
-            {
-                println!("Enabled {identity} (active).");
-                return;
-            }
-            match manager
-                .plugin_files()
-                .into_iter()
-                .find(|file| file.identity == identity)
-            {
-                Some(file) if file.decision == ConsentStatus::Pending => println!(
-                    "Enabled {identity}; it still needs consent (use /accept {identity})."
-                ),
-                Some(file) if file.decision == ConsentStatus::Denied => println!(
-                    "Enabled {identity}; its file is denied (use /accept {identity} first)."
-                ),
-                Some(file) if file.load_error.is_some() => {
-                    println!("Enabled {identity}, but it failed to load; see /plugins.");
-                }
-                _ => println!("Enabled {identity}."),
-            }
-        }
-        Err(error) => println!("enable failed: {error}"),
-    }
-}
-
-fn enqueue_consent(
-    file: PluginFileView,
-    queue: &mut VecDeque<PluginFileView>,
-    prompted: &mut HashSet<String>,
-) -> bool {
-    if prompted.insert(file.hash.clone()) {
-        queue.push_back(file);
-        true
-    } else {
-        false
-    }
-}
-
-fn discovered_messages(
-    manager: &Manager,
-    path: &PathBuf,
-    hash: &str,
-    changed: bool,
-    queue: &mut VecDeque<PluginFileView>,
-    prompted: &mut HashSet<String>,
-    consent_prompt_active: bool,
-    out: &mut Vec<String>,
-) {
-    if let Some(file) = manager
-        .plugin_files()
-        .into_iter()
-        .find(|file| file.path == *path && file.hash == hash)
-    {
-        match file.decision {
-            ConsentStatus::Pending => {
-                let label = format!("{} {}", file.identity, file.version);
-                if enqueue_consent(file, queue, prompted) && consent_prompt_active {
-                    out.push(format!("Plugin {label} is waiting for consent."));
-                }
-            }
-            ConsentStatus::Denied => {}
-            ConsentStatus::Approved => {
-                if file.identity_disabled {
-                    out.push(format!(
-                        "Plugin {} {} is approved but disabled. Use /enable {}.",
-                        file.identity, file.version, file.identity
-                    ));
-                } else if file.active {
-                    if changed {
-                        out.push(format!(
-                            "Updated plugin {} {} is active.",
-                            file.identity, file.version
-                        ));
-                    } else {
-                        out.push(format!(
-                            "Plugin {} {} is active.",
-                            file.identity, file.version
-                        ));
-                    }
-                } else if file.load_error.is_some() {
-                    out.push(format!(
-                        "Plugin {} {} failed to load; see /plugins.",
-                        file.identity, file.version
-                    ));
-                } else {
-                    out.push(format!(
-                        "Plugin {} {} is approved but not active; see /plugins.",
-                        file.identity, file.version
-                    ));
-                }
-            }
-        }
-        return;
-    }
-    if let Some(bad) = manager
-        .invalid_files()
-        .into_iter()
-        .find(|bad| bad.path == *path)
-    {
-        out.push(format!(
-            "Invalid plugin file {}: {}",
-            bad.path.display(),
-            bad.error
-        ));
-    } else {
-        out.push(format!("Plugin file changed: {}", path.display()));
-    }
-}
-
-fn handle_fs_event(
-    manager: &Manager,
+fn handle_cli_fs_event(
+    shell: &mut ShellSession,
+    editor: &mut LineEditor,
     event: FsEvent,
-    queue: &mut VecDeque<PluginFileView>,
-    prompted: &mut HashSet<String>,
-    consent_prompt_active: bool,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    match event {
-        FsEvent::Added { path, hash } => {
-            discovered_messages(
-                manager,
-                &path,
-                &hash,
-                false,
-                queue,
-                prompted,
-                consent_prompt_active,
-                &mut out,
-            );
-        }
-        FsEvent::Changed {
-            path, new_hash, ..
-        } => {
-            if let Some(old) = manager
-                .active_plugins()
-                .into_iter()
-                .find(|active| active.path == path && active.hash != new_hash)
-            {
-                out.push(format!(
-                    "Source file for active plugin {} {} changed; old version remains running until the new file is accepted or disabled.",
-                    old.identity, old.version
-                ));
-            }
-            discovered_messages(
-                manager,
-                &path,
-                &new_hash,
-                true,
-                queue,
-                prompted,
-                consent_prompt_active,
-                &mut out,
-            );
-        }
-        FsEvent::Removed { path } => {
-            if let Some(active) = manager
-                .active_plugins()
-                .into_iter()
-                .find(|active| active.path == path && active.source == SourceStatus::Missing)
-            {
-                out.push(format!(
-                    "Plugin file removed: {} (active plugin {} {} is still running).",
-                    path.display(),
-                    active.identity,
-                    active.version
-                ));
-            } else {
-                out.push(format!("Plugin file removed: {}.", path.display()));
+) {
+    let before = card_key(shell);
+    let response = shell.handle_fs(event);
+    let after = card_key(shell);
+    if !response.messages.is_empty() || before != after {
+        editor.clear_block();
+        print_entries(&response.messages);
+        if before != after {
+            if let Some(card) = shell.current_consent() {
+                print_consent_card(card);
+                editor.reset_for_prompt_change();
             }
         }
+        editor.redraw(shell.current_consent().is_some());
     }
-    out
 }
 
-fn handle_command_or_chat(
-    manager: &Manager,
-    session_id: u64,
-    line: &str,
-    queue: &mut VecDeque<PluginFileView>,
-    prompted: &mut HashSet<String>,
-) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if !trimmed.starts_with('/') {
-        match manager.send_session_message(session_id, trimmed) {
-            Ok(results) if results.is_empty() => {
-                println!("No chat plugin is enabled. Type /help for commands.");
-            }
-            Ok(results) => {
-                for result in results {
-                    match result.result {
-                        Ok(bytes) => println!(
-                            "{} {}: {}",
-                            result.plugin,
-                            result.version,
-                            String::from_utf8_lossy(&bytes)
-                        ),
-                        Err(error) => {
-                            println!("{} {}: error: {error}", result.plugin, result.version)
-                        }
-                    }
-                }
-            }
-            Err(error) => println!("chat failed: {error}"),
+fn run_interactive_cli(
+    manager: &Arc<Manager>,
+    shell: &mut ShellSession,
+    allow_tui: bool,
+    printed_startup: &mut bool,
+    _guard: TerminalGuard,
+) -> CliOutcome {
+    let mut editor = LineEditor::new();
+    if !*printed_startup {
+        for line in startup_lines(manager) {
+            println!("{line}");
         }
-        return false;
+        *printed_startup = true;
     }
-    let mut parts = trimmed.splitn(2, char::is_whitespace);
-    let command = parts.next().unwrap_or_default().to_ascii_lowercase();
-    let argument = parts.next().map(str::trim).filter(|arg| !arg.is_empty());
-    match command.as_str() {
-        "/help" => print_help(),
-        "/plugins" => print_plugins(manager),
-        "/scan" => match manager.scan() {
-            Ok(events) => {
-                println!("Scan complete: {} change(s).", events.len());
-                for event in events {
-                    for message in handle_fs_event(manager, event, queue, prompted, false) {
-                        println!("{message}");
-                    }
-                }
-            }
-            Err(error) => println!("Scan failed: {error}"),
-        },
-        "/accept" => match argument {
-            Some(selector) => match resolve_file(manager, selector) {
-                Ok(file) => accept_file(manager, &file),
-                Err(error) => println!("accept: {error}"),
-            },
-            None => println!("Usage: /accept <plugin name or hash prefix>"),
-        },
-        "/deny" => match argument {
-            Some(selector) => match resolve_file(manager, selector) {
-                Ok(file) => deny_file(manager, &file),
-                Err(error) => println!("deny: {error}"),
-            },
-            None => println!("Usage: /deny <plugin name or hash prefix>"),
-        },
-        "/enable" => match argument {
-            Some(selector) => match resolve_identity(manager, selector) {
-                Ok(identity) => enable_identity(manager, &identity),
-                Err(error) => println!("enable: {error}"),
-            },
-            None => println!("Usage: /enable <plugin name>"),
-        },
-        "/disable" => match argument {
-            Some(selector) => match resolve_identity(manager, selector) {
-                Ok(identity) => match manager.disable_identity(&identity) {
-                    Ok(()) => println!("Disabled {identity}."),
-                    Err(error) => println!("disable failed: {error}"),
-                },
-                Err(error) => println!("disable: {error}"),
-            },
-            None => println!("Usage: /disable <plugin name>"),
-        },
-        "/delete" => match argument {
-            Some(selector) => match resolve_identity(manager, selector) {
-                Ok(identity) => match manager.disable_and_delete(&identity) {
-                    Ok(outcome) => print_delete_outcome(outcome),
-                    Err(error) => println!("delete failed: {error}"),
-                },
-                Err(error) => println!("delete: {error}"),
-            },
-            None => println!("Usage: /delete <plugin name>"),
-        },
-        "/logs" => print_logs(manager),
-        "/quit" | "/exit" => return true,
-        _ => println!("Unknown command {command}. Type /help."),
+    if let Some(card) = shell.current_consent() {
+        print_consent_card(card);
     }
-    false
-}
 
-fn handle_consent_answer(
-    manager: &Manager,
-    card: &PluginFileView,
-    answer: &str,
-    prompted: &mut HashSet<String>,
-) -> Option<()> {
-    let answer = answer.trim().to_ascii_lowercase();
-    match answer.as_str() {
-        "" | "l" | "later" | "s" | "skip" => {
-            prompted.remove(&card.hash);
-            println!(
-                "Left pending. Use /accept {} or /deny {} later.",
-                card.identity, card.identity
-            );
-            Some(())
-        }
-        "y" | "yes" => {
-            accept_file(manager, card);
-            Some(())
-        }
-        "n" | "no" => {
-            deny_file(manager, card);
-            Some(())
-        }
-        _ => {
-            println!("Answer y to accept, n to deny, or press Enter to decide later.");
+    let (fs_tx, fs_rx) = mpsc::channel::<FsEvent>();
+    let _watcher = match manager.watch(Duration::from_millis(500), move |event| {
+        let _ = fs_tx.send(event);
+    }) {
+        Ok(watcher) => Some(watcher),
+        Err(error) => {
+            eprintln!("failed to start plugin watcher: {error}");
             None
         }
+    };
+
+    editor.redraw(shell.current_consent().is_some());
+    let mut pending = VecDeque::new();
+    let mut outcome = CliOutcome::Finished;
+
+    'main: loop {
+        loop {
+            match fs_rx.try_recv() {
+                Ok(event) => handle_cli_fs_event(shell, &mut editor, event),
+                Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        if allow_tui && active_ui_plugin(manager).is_some() {
+            editor.clear_block();
+            outcome = CliOutcome::UiAvailable;
+            break 'main;
+        }
+        if !input_ready(&pending, 40) {
+            continue;
+        }
+        let Some(key) = next_tty_key(&mut pending) else {
+            editor.clear_block();
+            break 'main;
+        };
+        let consent_active = shell.current_consent().is_some();
+        if editor.confirm_exit {
+            match key {
+                Key::CtrlC | Key::CtrlD => {
+                    editor.clear_block();
+                    break 'main;
+                }
+                Key::Escape => {
+                    editor.confirm_exit = false;
+                    editor.redraw(consent_active);
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match key {
+            Key::CtrlC | Key::CtrlD => {
+                editor.completion_open = false;
+                editor.confirm_exit = true;
+                editor.redraw(consent_active);
+            }
+            Key::Escape => {
+                if editor.completion_open {
+                    editor.completion_open = false;
+                } else {
+                    editor.buffer.clear();
+                }
+                editor.redraw(consent_active);
+            }
+            Key::Tab => {
+                if !consent_active && completion_eligible(&editor.buffer) {
+                    if editor.completion_open {
+                        let matches = completion_matches(&editor.buffer);
+                        if matches.len() == 1 {
+                            editor.buffer = matches[0].name.to_string();
+                            editor.completion_open = false;
+                        }
+                    } else {
+                        editor.completion_open = true;
+                    }
+                    editor.redraw(false);
+                }
+            }
+            Key::Enter => {
+                let line = editor.take_buffer();
+                editor.clear_block();
+                let before = card_key(shell);
+                let response = shell.submit_line(&line);
+                print_entries(&response.messages);
+                if response.exit {
+                    break 'main;
+                }
+                let after = card_key(shell);
+                if before != after {
+                    if let Some(card) = shell.current_consent() {
+                        print_consent_card(card);
+                        editor.reset_for_prompt_change();
+                    }
+                }
+                editor.redraw(shell.current_consent().is_some());
+            }
+            Key::Backspace => {
+                if !editor.buffer.is_empty() {
+                    editor.buffer.pop();
+                    if editor.completion_open && !completion_eligible(&editor.buffer) {
+                        editor.completion_open = false;
+                    }
+                    editor.redraw(consent_active);
+                }
+            }
+            Key::Char(ch) => {
+                editor.buffer.push(ch);
+                if editor.completion_open && !completion_eligible(&editor.buffer) {
+                    editor.completion_open = false;
+                }
+                editor.redraw(consent_active);
+            }
+        }
+        if allow_tui && active_ui_plugin(manager).is_some() {
+            editor.clear_block();
+            outcome = CliOutcome::UiAvailable;
+            break 'main;
+        }
     }
+
+    if outcome == CliOutcome::Finished {
+        println!();
+    }
+    outcome
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn slash_completion_lists_all_commands() {
-        let matches = completion_matches("/");
-        assert_eq!(matches.len(), COMMANDS.len());
+fn run_pipe_cli(
+    manager: &Arc<Manager>,
+    shell: &mut ShellSession,
+    printed_startup: &mut bool,
+) -> CliOutcome {
+    if !*printed_startup {
+        for line in startup_lines(manager) {
+            println!("{line}");
+        }
+        *printed_startup = true;
     }
-
-    #[test]
-    fn slash_completion_filters_as_letters_are_typed() {
-        let matches = completion_matches("/pl");
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].name, "/plugins");
-        let matches = completion_matches("/d");
-        let names: Vec<_> = matches.iter().map(|spec| spec.name).collect();
-        assert!(names.contains(&"/delete"));
-        assert!(names.contains(&"/deny"));
-        assert!(names.contains(&"/disable"));
+    if let Some(card) = shell.current_consent() {
+        print_consent_card(card);
     }
+    render_pipe_prompt(shell.current_consent().is_some());
 
-    #[test]
-    fn slash_completion_closes_outside_command_token() {
-        assert!(!completion_eligible("/plugins "));
-        assert!(!completion_eligible("hello"));
-        assert!(!completion_eligible(""));
-        assert!(completion_eligible("/"));
-        assert!(completion_eligible("/pl"));
+    let (ui_tx, ui_rx) = mpsc::channel::<UiEvent>();
+    let input_tx = ui_tx.clone();
+    thread::spawn(move || line_input_loop(input_tx));
+    let watcher_tx = ui_tx.clone();
+    let _watcher = match manager.watch(Duration::from_millis(500), move |event| {
+        let _ = watcher_tx.send(UiEvent::Fs(event));
+    }) {
+        Ok(watcher) => Some(watcher),
+        Err(error) => {
+            eprintln!("failed to start plugin watcher: {error}");
+            None
+        }
+    };
+    drop(ui_tx);
+
+    loop {
+        match ui_rx.recv() {
+            Ok(UiEvent::Line(None)) => break,
+            Ok(UiEvent::Fs(event)) => {
+                let before = card_key(shell);
+                let response = shell.handle_fs(event);
+                let after = card_key(shell);
+                if !response.messages.is_empty() || before != after {
+                    println!();
+                    print_entries(&response.messages);
+                    print_new_consent_card(shell, before, after);
+                    render_pipe_prompt(shell.current_consent().is_some());
+                }
+            }
+            Ok(UiEvent::Line(Some(line))) => {
+                let before = card_key(shell);
+                let response = shell.submit_line(&line);
+                print_entries(&response.messages);
+                if response.exit {
+                    break;
+                }
+                let after = card_key(shell);
+                print_new_consent_card(shell, before, after);
+                render_pipe_prompt(shell.current_consent().is_some());
+            }
+            Err(_) => break,
+        }
+    }
+    CliOutcome::Finished
+}
+
+fn run_cli_loop(
+    manager: &Arc<Manager>,
+    shell: &mut ShellSession,
+    allow_tui: bool,
+    printed_startup: &mut bool,
+) -> CliOutcome {
+    if interactive_stdin() {
+        match TerminalGuard::enter() {
+            Ok(guard) => {
+                return run_interactive_cli(manager, shell, allow_tui, printed_startup, guard);
+            }
+            Err(error) => eprintln!("warning: interactive terminal setup failed: {error}"),
+        }
+    }
+    run_pipe_cli(manager, shell, printed_startup)
+}
+
+struct TuiOutcome {
+    kind: TuiOutcomeKind,
+    displayed: bool,
+}
+
+enum TuiOutcomeKind {
+    Quit,
+    Unavailable(String),
+    Error(String),
+}
+
+fn run_tui_loop(manager: &Arc<Manager>, shell: &mut ShellSession, identity: &str) -> TuiOutcome {
+    let (fs_tx, fs_rx) = mpsc::channel::<FsEvent>();
+    let _watcher = match manager.watch(Duration::from_millis(500), move |event| {
+        let _ = fs_tx.send(event);
+    }) {
+        Ok(watcher) => Some(watcher),
+        Err(error) => {
+            eprintln!("failed to start plugin watcher: {error}");
+            None
+        }
+    };
+    let mut displayed = false;
+
+    loop {
+        loop {
+            match fs_rx.try_recv() {
+                Ok(event) => {
+                    let _ = shell.handle_fs(event);
+                }
+                Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+
+        let snapshot = shell.ui_snapshot();
+        let payload = encode_ui_snapshot(&snapshot);
+        match manager.invoke_identity(identity, CAP_UI_SHELL, METHOD_UI_TICK, &payload) {
+            Ok(bytes) => {
+                let action = match decode_ui_action(&bytes) {
+                    Ok(action) => action,
+                    Err(error) => {
+                        return TuiOutcome {
+                            kind: TuiOutcomeKind::Error(format!(
+                                "TUI plugin {identity} returned an invalid response: {error}"
+                            )),
+                            displayed,
+                        };
+                    }
+                };
+                displayed = true;
+                match action.kind {
+                    UiActionKind::Tick => {}
+                    UiActionKind::Submit => {
+                        let response = shell.submit_line(&action.text);
+                        if response.exit {
+                            return TuiOutcome {
+                                kind: TuiOutcomeKind::Quit,
+                                displayed,
+                            };
+                        }
+                    }
+                    UiActionKind::Quit => {
+                        return TuiOutcome {
+                            kind: TuiOutcomeKind::Quit,
+                            displayed,
+                        };
+                    }
+                }
+            }
+            Err(microchat_host::ManagerError::UnknownPlugin(_)) => {
+                return TuiOutcome {
+                    kind: TuiOutcomeKind::Unavailable(format!(
+                        "TUI plugin {identity} is no longer active; returning to plain prompt."
+                    )),
+                    displayed,
+                };
+            }
+            Err(microchat_host::ManagerError::Invoke(error)) => {
+                if error.status == STATUS_CANCELLED {
+                    return TuiOutcome {
+                        kind: TuiOutcomeKind::Unavailable(format!(
+                            "TUI plugin {identity} stopped accepting work; returning to plain prompt."
+                        )),
+                        displayed,
+                    };
+                }
+                return TuiOutcome {
+                    kind: TuiOutcomeKind::Error(format!("TUI plugin {identity} failed: {error}")),
+                    displayed,
+                };
+            }
+            Err(error) => {
+                return TuiOutcome {
+                    kind: TuiOutcomeKind::Error(format!(
+                        "TUI plugin {identity} invocation failed: {error}"
+                    )),
+                    displayed,
+                };
+            }
+        }
     }
 }
 
@@ -1078,238 +752,44 @@ fn main() {
         eprintln!("initial scan failed: {error}");
     }
 
-    let files = manager.plugin_files();
-    let pending = manager.pending_consent();
-    let active_count = manager.active_plugins().len();
-    let invalid_count = manager.invalid_files().len();
-    if files.is_empty() && pending.is_empty() && active_count == 0 && invalid_count == 0 {
-        println!(
-            "Microchat watching {} — no plugins found. Type /help for commands.",
-            manager.plugins_dir().display()
-        );
-    } else {
-        println!(
-            "Microchat watching {} — {} active, {} file(s), {} need consent. Type /help.",
-            manager.plugins_dir().display(),
-            active_count,
-            files.len(),
-            pending.len()
-        );
-    }
-    if invalid_count > 0 {
-        println!("{invalid_count} invalid plugin file(s); see /plugins.");
-    }
+    let mut shell = ShellSession::new(manager.clone());
+    let mut printed_startup = false;
+    let mut allow_tui = true;
 
-    let mut consent_queue = VecDeque::new();
-    let mut prompted = HashSet::new();
-    for file in pending {
-        enqueue_consent(file, &mut consent_queue, &mut prompted);
-    }
-
-    let mut terminal_guard = None;
-    let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
-    if is_tty {
-        match TerminalGuard::enter() {
-            Ok(guard) => terminal_guard = Some(guard),
-            Err(error) => eprintln!("warning: interactive terminal setup failed: {error}"),
-        }
-    }
-    let mut editor = if terminal_guard.is_some() {
-        Some(LineEditor::new())
-    } else {
-        None
-    };
-    let interactive = editor.is_some();
-
-    let mut current_consent: Option<PluginFileView> = None;
-    activate_next_card(&mut consent_queue, &mut current_consent);
-
-    let (ui_tx, ui_rx) = mpsc::channel::<UiEvent>();
-    let input_tx = ui_tx.clone();
-    if interactive {
-        thread::spawn(move || tty_input_loop(input_tx));
-    } else {
-        thread::spawn(move || line_input_loop(input_tx));
-    }
-    let watcher_tx = ui_tx.clone();
-    let _watcher = match manager.watch(Duration::from_millis(500), move |event| {
-        let _ = watcher_tx.send(UiEvent::Fs(event));
-    }) {
-        Ok(watcher) => Some(watcher),
-        Err(error) => {
-            eprintln!("failed to start plugin watcher: {error}");
+    loop {
+        let ui_plugin = if allow_tui && interactive_tui_terminal() {
+            active_ui_plugin(&manager)
+        } else {
             None
-        }
-    };
-    drop(ui_tx);
-
-    let session_id = manager.create_session("cli chat");
-    if let Some(ed) = editor.as_mut() {
-        ed.redraw(current_consent.is_some());
-    } else {
-        render_pipe_prompt(current_consent.is_some());
-    }
-
-    'main: while let Ok(event) = ui_rx.recv() {
-        match event {
-            UiEvent::Line(None) => {
-                if let Some(ed) = editor.as_mut() {
-                    ed.clear_block();
-                }
-                break;
+        };
+        if let Some(identity) = ui_plugin {
+            let outcome = run_tui_loop(&manager, &mut shell, &identity);
+            if outcome.displayed {
+                printed_startup = true;
             }
-            UiEvent::Fs(event) => {
-                let was_showing_consent = current_consent.is_some();
-                let messages = handle_fs_event(
-                    &manager,
-                    event,
-                    &mut consent_queue,
-                    &mut prompted,
-                    was_showing_consent,
-                );
-                let card_waiting = current_consent.is_none() && !consent_queue.is_empty();
-                if !messages.is_empty() || card_waiting {
-                    if let Some(ed) = editor.as_mut() {
-                        ed.clear_block();
-                        for message in messages {
-                            println!("{message}");
-                        }
-                        if activate_next_card(&mut consent_queue, &mut current_consent) {
-                            ed.reset_for_prompt_change();
-                        }
-                        ed.redraw(current_consent.is_some());
-                    } else {
-                        println!();
-                        for message in messages {
-                            println!("{message}");
-                        }
-                        activate_next_card(&mut consent_queue, &mut current_consent);
-                        render_pipe_prompt(current_consent.is_some());
+            match outcome.kind {
+                TuiOutcomeKind::Quit => break,
+                TuiOutcomeKind::Unavailable(message) => {
+                    println!("{message}");
+                    let next = active_ui_plugin(&manager);
+                    if next.is_some() && next.as_deref() == Some(identity.as_str()) {
+                        allow_tui = false;
                     }
+                }
+                TuiOutcomeKind::Error(message) => {
+                    eprintln!("{message}");
+                    allow_tui = false;
                 }
             }
-            UiEvent::Key(key) => {
-                let Some(ed) = editor.as_mut() else {
-                    continue;
-                };
-                let consent_active = current_consent.is_some();
-                if ed.confirm_exit {
-                    match key {
-                        Key::CtrlC | Key::CtrlD => {
-                            ed.clear_block();
-                            break 'main;
-                        }
-                        Key::Escape => {
-                            ed.confirm_exit = false;
-                            ed.redraw(consent_active);
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-                match key {
-                    Key::CtrlC | Key::CtrlD => {
-                        ed.completion_open = false;
-                        ed.confirm_exit = true;
-                        ed.redraw(consent_active);
-                    }
-                    Key::Escape => {
-                        if ed.completion_open {
-                            ed.completion_open = false;
-                        } else {
-                            ed.buffer.clear();
-                        }
-                        ed.redraw(consent_active);
-                    }
-                    Key::Tab => {
-                        if !consent_active && completion_eligible(&ed.buffer) {
-                            if ed.completion_open {
-                                let matches = completion_matches(&ed.buffer);
-                                if matches.len() == 1 {
-                                    ed.buffer = matches[0].name.to_string();
-                                    ed.completion_open = false;
-                                }
-                            } else {
-                                ed.completion_open = true;
-                            }
-                            ed.redraw(false);
-                        }
-                    }
-                    Key::Enter => {
-                        if consent_active {
-                            let card = current_consent.clone().expect("consent card active");
-                            let answer = ed.take_buffer();
-                            ed.clear_block();
-                            if handle_consent_answer(&manager, &card, &answer, &mut prompted)
-                                .is_some()
-                            {
-                                current_consent = None;
-                                if activate_next_card(&mut consent_queue, &mut current_consent) {
-                                    ed.reset_for_prompt_change();
-                                }
-                            }
-                            ed.redraw(current_consent.is_some());
-                        } else {
-                            let line = ed.take_buffer();
-                            ed.clear_block();
-                            if handle_command_or_chat(
-                                &manager,
-                                session_id,
-                                &line,
-                                &mut consent_queue,
-                                &mut prompted,
-                            ) {
-                                break 'main;
-                            }
-                            if activate_next_card(&mut consent_queue, &mut current_consent) {
-                                ed.reset_for_prompt_change();
-                            }
-                            ed.redraw(current_consent.is_some());
-                        }
-                    }
-                    Key::Backspace => {
-                        if !ed.buffer.is_empty() {
-                            ed.buffer.pop();
-                            if ed.completion_open && !completion_eligible(&ed.buffer) {
-                                ed.completion_open = false;
-                            }
-                            ed.redraw(consent_active);
-                        }
-                    }
-                    Key::Char(ch) => {
-                        ed.buffer.push(ch);
-                        if ed.completion_open && !completion_eligible(&ed.buffer) {
-                            ed.completion_open = false;
-                        }
-                        ed.redraw(consent_active);
-                    }
-                }
-            }
-            UiEvent::Line(Some(line)) => {
-                if let Some(card) = current_consent.clone() {
-                    if handle_consent_answer(&manager, &card, &line, &mut prompted).is_some() {
-                        current_consent = None;
-                        activate_next_card(&mut consent_queue, &mut current_consent);
-                    }
-                    render_pipe_prompt(current_consent.is_some());
-                } else if handle_command_or_chat(
-                    &manager,
-                    session_id,
-                    &line,
-                    &mut consent_queue,
-                    &mut prompted,
-                ) {
-                    break 'main;
-                } else {
-                    activate_next_card(&mut consent_queue, &mut current_consent);
-                    render_pipe_prompt(current_consent.is_some());
+        } else {
+            let cli_allow_tui = allow_tui && interactive_tui_terminal();
+            let outcome = run_cli_loop(&manager, &mut shell, cli_allow_tui, &mut printed_startup);
+            match outcome {
+                CliOutcome::Finished => break,
+                CliOutcome::UiAvailable => {
+                    allow_tui = true;
                 }
             }
         }
     }
-
-    if interactive {
-        println!();
-    }
-    drop(terminal_guard);
 }

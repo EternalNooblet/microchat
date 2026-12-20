@@ -6,6 +6,7 @@ pub mod loader;
 pub mod manager;
 pub mod runtime;
 pub mod sha256;
+pub mod shell;
 pub mod state;
 
 pub use instance::{InstanceInfo, InvokeError, LogEntry, PluginInstance};
