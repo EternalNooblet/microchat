@@ -22,7 +22,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 
 [profile.release]
 opt-level = 3
