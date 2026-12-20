@@ -450,7 +450,11 @@ macro_rules! export_plugin {
     ) => {
         #[used]
         #[cfg_attr(target_os = "macos", link_section = "__DATA,__microchat_meta")]
-        #[cfg_attr(not(target_os = "macos"), link_section = ".microchat.meta")]
+        #[cfg_attr(target_os = "windows", link_section = ".mchat")]
+        #[cfg_attr(
+            not(any(target_os = "macos", target_os = "windows")),
+            link_section = ".microchat.meta"
+        )]
         static __MICROCHAT_PLUGIN_METADATA: $crate::__private::PluginMetadataRecord =
             $crate::__private::PluginMetadataRecord::new(
                 $name,

@@ -34,6 +34,10 @@ fn fixture_lib(name: &str) -> PathBuf {
     .into()
 }
 
+fn plugin_file(stem: &str) -> String {
+    format!("{stem}{}", std::env::consts::DLL_SUFFIX)
+}
+
 fn fixture_build_dir() -> &'static PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
@@ -121,9 +125,10 @@ impl TestEnv {
         Arc::new(Manager::new(self.config()).expect("manager"))
     }
 
-    fn install(&self, lib_name: &str, dest_name: &str) -> PathBuf {
+    fn install(&self, lib_name: &str, dest_stem: &str) -> PathBuf {
         let src = fixture_path(lib_name);
-        let dst = self.plugins.join(dest_name);
+        let dest_name = plugin_file(dest_stem);
+        let dst = self.plugins.join(&dest_name);
         let tmp = self.plugins.join(format!(".{dest_name}.tmp"));
         fs::copy(&src, &tmp).unwrap();
         fs::rename(&tmp, &dst).unwrap();
@@ -165,6 +170,7 @@ fn wait_for_log(manager: &Manager, needle: &str, timeout: Duration) {
     );
 }
 
+#[cfg(target_os = "linux")]
 fn maps_contains(path: &Path) -> bool {
     let needle = path.to_string_lossy().into_owned();
     fs::read_to_string("/proc/self/maps")
@@ -175,7 +181,7 @@ fn maps_contains(path: &Path) -> bool {
 #[test]
 fn pending_plugin_has_metadata_but_does_not_execute_until_accepted() {
     let env = TestEnv::new("pending_accept");
-    let path = env.install("fixture_echo_v1", "echo.so");
+    let path = env.install("fixture_echo_v1", "echo");
     let manager = env.manager();
     let events = manager.scan().unwrap();
     assert!(matches!(
@@ -214,13 +220,16 @@ fn pending_plugin_has_metadata_but_does_not_execute_until_accepted() {
         .any(|l| l.message.contains("echo-v1 initialized")));
 
     // Approval is persisted in host data and auto-loads after a restart.
+    #[cfg(target_os = "linux")]
     let image_path = env.data.join("images").join(format!(
         "{}{}",
         file.hash,
         std::env::consts::DLL_SUFFIX
     ));
+    #[cfg(target_os = "linux")]
     assert!(maps_contains(&image_path));
     drop(manager);
+    #[cfg(target_os = "linux")]
     assert!(!maps_contains(&image_path), "unload releases library image");
 
     let manager2 = env.manager();
@@ -237,7 +246,7 @@ fn pending_plugin_has_metadata_but_does_not_execute_until_accepted() {
 #[test]
 fn denied_plugin_is_remembered_across_restarts_and_can_later_be_accepted() {
     let env = TestEnv::new("deny_accept");
-    env.install("fixture_echo_v1", "echo.so");
+    env.install("fixture_echo_v1", "echo");
     let manager = env.manager();
     manager.scan().unwrap();
     let hash = hash_for(&manager, "microchat.fixture.echo", "1.0.0");
@@ -268,7 +277,7 @@ fn denied_plugin_is_remembered_across_restarts_and_can_later_be_accepted() {
 #[test]
 fn changed_file_needs_new_decision_and_denied_update_keeps_old_running() {
     let env = TestEnv::new("denied_update");
-    env.install("fixture_echo_v1", "echo.so");
+    env.install("fixture_echo_v1", "echo");
     let manager = env.manager();
     manager.scan().unwrap();
     let old_hash = hash_for(&manager, "microchat.fixture.echo", "1.0.0");
@@ -278,7 +287,7 @@ fn changed_file_needs_new_decision_and_denied_update_keeps_old_running() {
         b"echo-v1:one"
     );
 
-    env.install("fixture_echo_v2", "echo.so");
+    env.install("fixture_echo_v2", "echo");
     let events = manager.scan().unwrap();
     assert!(events.iter().any(|e| matches!(
         e,
@@ -333,16 +342,18 @@ fn changed_file_needs_new_decision_and_denied_update_keeps_old_running() {
 #[test]
 fn accepted_update_starts_new_drains_inflight_old_and_unloads_old() {
     let env = TestEnv::new("accepted_update");
-    env.install("fixture_echo_v1", "echo.so");
+    env.install("fixture_echo_v1", "echo");
     let manager = env.manager();
     manager.scan().unwrap();
     let old_hash = hash_for(&manager, "microchat.fixture.echo", "1.0.0");
     manager.accept_hash(&old_hash).unwrap();
+    #[cfg(target_os = "linux")]
     let old_image = env.data.join("images").join(format!(
         "{}{}",
         old_hash,
         std::env::consts::DLL_SUFFIX
     ));
+    #[cfg(target_os = "linux")]
     assert!(maps_contains(&old_image));
 
     let old_call_manager = manager.clone();
@@ -351,9 +362,10 @@ fn accepted_update_starts_new_drains_inflight_old_and_unloads_old() {
     });
     wait_for_log(&manager, "echo-v1:delay:1500", Duration::from_secs(2));
 
-    env.install("fixture_echo_v2", "echo.so");
+    env.install("fixture_echo_v2", "echo");
     manager.scan().unwrap();
     let new_hash = hash_for(&manager, "microchat.fixture.echo", "2.0.0");
+    #[cfg(target_os = "linux")]
     let new_image = env.data.join("images").join(format!(
         "{}{}",
         new_hash,
@@ -379,6 +391,7 @@ fn accepted_update_starts_new_drains_inflight_old_and_unloads_old() {
         during_drain[0].result.as_ref().unwrap(),
         b"echo-v2:during-drain"
     );
+    #[cfg(target_os = "linux")]
     assert!(maps_contains(&old_image), "old image still mapped while draining");
 
     accept_thread.join().unwrap().unwrap();
@@ -392,7 +405,9 @@ fn accepted_update_starts_new_drains_inflight_old_and_unloads_old() {
         manager.chat_send("after")[0].result.as_ref().unwrap(),
         b"echo-v2:after"
     );
+    #[cfg(target_os = "linux")]
     assert!(!maps_contains(&old_image), "old image unloaded after drain");
+    #[cfg(target_os = "linux")]
     assert!(maps_contains(&new_image), "new image loaded");
     let logs = manager.logs();
     assert!(logs.iter().any(|l| l.message.contains("echo-v1 shutdown")));
@@ -402,16 +417,18 @@ fn accepted_update_starts_new_drains_inflight_old_and_unloads_old() {
 #[test]
 fn disable_cancels_inflight_work_unloads_and_persists_disabled_state() {
     let env = TestEnv::new("disable_cancel");
-    env.install("fixture_echo_v1", "echo.so");
+    env.install("fixture_echo_v1", "echo");
     let manager = env.manager();
     manager.scan().unwrap();
     let hash = hash_for(&manager, "microchat.fixture.echo", "1.0.0");
     manager.accept_hash(&hash).unwrap();
+    #[cfg(target_os = "linux")]
     let image = env.data.join("images").join(format!(
         "{}{}",
         hash,
         std::env::consts::DLL_SUFFIX
     ));
+    #[cfg(target_os = "linux")]
     assert!(maps_contains(&image));
     manager.clear_logs();
 
@@ -427,6 +444,7 @@ fn disable_cancels_inflight_work_unloads_and_persists_disabled_state() {
     let err = results[0].result.as_ref().unwrap_err();
     assert_eq!(err.status, STATUS_CANCELLED);
     assert!(manager.active_plugins().is_empty());
+    #[cfg(target_os = "linux")]
     assert!(!maps_contains(&image));
     assert!(manager.logs().iter().any(|l| l.message.contains("echo-v1 shutdown")));
     let file = &manager.plugin_files()[0];
@@ -455,7 +473,7 @@ fn disable_cancels_inflight_work_unloads_and_persists_disabled_state() {
 #[test]
 fn disable_and_delete_verifies_version_ignores_own_event_and_keeps_new_file() {
     let env = TestEnv::new("disable_delete");
-    let plugin_path = env.install("fixture_echo_v1", "echo.so");
+    let plugin_path = env.install("fixture_echo_v1", "echo");
     let manager = env.manager();
     manager.scan().unwrap();
     let v1_hash = hash_for(&manager, "microchat.fixture.echo", "1.0.0");
@@ -476,7 +494,7 @@ fn disable_and_delete_verifies_version_ignores_own_event_and_keeps_new_file() {
     );
 
     // Re-adding the same file does not auto-start while disabled.
-    env.install("fixture_echo_v1", "echo.so");
+    env.install("fixture_echo_v1", "echo");
     let events = manager.scan().unwrap();
     assert!(events.iter().any(|e| matches!(e, FsEvent::Added { .. })));
     let file = &manager.plugin_files()[0];
@@ -505,11 +523,11 @@ fn disable_and_delete_verifies_version_ignores_own_event_and_keeps_new_file() {
     assert!(manager.active_plugins().is_empty());
 
     // Replaced by a pending newer version: disable+delete must not delete new file.
-    env.install("fixture_echo_v1", "echo.so");
+    env.install("fixture_echo_v1", "echo");
     manager.scan().unwrap();
     manager.enable_identity("microchat.fixture.echo").unwrap();
     assert_eq!(manager.active_plugins()[0].version, "1.0.0");
-    env.install("fixture_echo_v2", "echo.so");
+    env.install("fixture_echo_v2", "echo");
     manager.scan().unwrap();
     let v2_hash = hash_for(&manager, "microchat.fixture.echo", "2.0.0");
     assert_eq!(manager.active_plugins()[0].version, "1.0.0");
@@ -568,12 +586,12 @@ fn disable_and_delete_verifies_version_ignores_own_event_and_keeps_new_file() {
 #[test]
 fn built_in_validation_rejects_bad_files_without_executing_them() {
     let env = TestEnv::new("validation");
-    env.install("fixture_echo_v1", "good.so");
-    env.install("fixture_bad_abi", "bad_abi.so");
-    env.install("fixture_no_metadata", "no_meta.so");
-    fs::write(env.plugins.join("fake.so"), vec![b'x'; 128]).unwrap();
+    env.install("fixture_echo_v1", "good");
+    env.install("fixture_bad_abi", "bad_abi");
+    env.install("fixture_no_metadata", "no_meta");
+    fs::write(env.plugins.join(plugin_file("fake")), vec![b'x'; 128]).unwrap();
     let full = fs::read(fixture_path("fixture_echo_v1")).unwrap();
-    fs::write(env.plugins.join("truncated.so"), &full[..32]).unwrap();
+    fs::write(env.plugins.join(plugin_file("truncated")), &full[..32]).unwrap();
 
     let manager = env.manager();
     manager.scan().unwrap();
@@ -590,15 +608,17 @@ fn built_in_validation_rejects_bad_files_without_executing_them() {
             .error
             .clone()
     };
-    assert!(find_err("bad_abi.so").contains("999"));
-    assert!(find_err("no_meta.so").contains("no embedded plugin metadata"));
-    assert!(find_err("fake.so").contains("ELF"));
-    assert!(find_err("truncated.so").to_lowercase().contains("small"));
+    assert!(find_err(&plugin_file("bad_abi")).contains("999"));
+    assert!(find_err(&plugin_file("no_meta")).contains("no embedded plugin metadata"));
+    assert!(find_err(&plugin_file("fake")).contains("native"));
+    assert!(find_err(&plugin_file("truncated"))
+        .to_lowercase()
+        .contains("small"));
     assert!(manager.active_plugins().is_empty());
     assert!(manager.logs().is_empty());
     let bad_hash = invalid
         .iter()
-        .find(|i| i.path.ends_with("bad_abi.so"))
+        .find(|i| i.path.ends_with(plugin_file("bad_abi")))
         .unwrap()
         .hash
         .clone()
@@ -613,9 +633,9 @@ fn built_in_validation_rejects_bad_files_without_executing_them() {
 #[test]
 fn panics_are_contained_at_the_abi_boundary() {
     let env = TestEnv::new("panics");
-    env.install("fixture_echo_v1", "echo.so");
-    env.install("fixture_panic_invoke", "panic_invoke.so");
-    env.install("fixture_panic_init", "panic_init.so");
+    env.install("fixture_echo_v1", "echo");
+    env.install("fixture_panic_invoke", "panic_invoke");
+    env.install("fixture_panic_init", "panic_init");
     let manager = env.manager();
     manager.scan().unwrap();
     manager.accept_hash(&hash_for(&manager, "microchat.fixture.echo", "1.0.0")).unwrap();
@@ -666,8 +686,8 @@ fn panics_are_contained_at_the_abi_boundary() {
 #[test]
 fn host_enforces_permissions_and_async_model_capability_works() {
     let env = TestEnv::new("runtime");
-    env.install("fixture_permission_denied", "denied.so");
-    env.install("microchat_assistant_chat", "assistant.so");
+    env.install("fixture_permission_denied", "denied");
+    env.install("microchat_assistant_chat", "assistant");
     let manager = env.manager();
     manager.scan().unwrap();
 
@@ -710,7 +730,7 @@ fn host_enforces_permissions_and_async_model_capability_works() {
 #[test]
 fn sample_echo_plugin_works_and_delete_failure_is_reported() {
     let env = TestEnv::new("sample_echo");
-    env.install("microchat_echo_chat", "echo_chat.so");
+    env.install("microchat_echo_chat", "echo_chat");
     let manager = env.manager();
     manager.scan().unwrap();
     let file = manager.plugin_files().into_iter().next().unwrap();
@@ -721,7 +741,7 @@ fn sample_echo_plugin_works_and_delete_failure_is_reported() {
     assert_eq!(results[0].result.as_ref().unwrap(), b"echo: hi sample");
 
     // Delete failure path: replace source with a directory so removal fails.
-    let source = env.plugins.join("echo_chat.so");
+    let source = env.plugins.join(plugin_file("echo_chat"));
     fs::remove_file(&source).unwrap();
     fs::create_dir(&source).unwrap();
     let outcome = manager.disable_and_delete("microchat.echo-chat").unwrap();
@@ -744,7 +764,7 @@ fn watcher_automatically_detects_plugins_and_updates_without_restart() {
         })
         .unwrap();
 
-    env.install("fixture_echo_v1", "echo.so");
+    env.install("fixture_echo_v1", "echo");
     wait_until(
         Duration::from_secs(5),
         || manager.plugin_files().len() == 1,
@@ -772,7 +792,7 @@ fn watcher_automatically_detects_plugins_and_updates_without_restart() {
         b"echo-v1:auto"
     );
 
-    env.install("fixture_echo_v2", "echo.so");
+    env.install("fixture_echo_v2", "echo");
     wait_until(
         Duration::from_secs(5),
         || {
@@ -810,7 +830,7 @@ fn watcher_automatically_detects_plugins_and_updates_without_restart() {
 #[test]
 fn session_message_routing_passes_context_and_records_history() {
     let env = TestEnv::new("sessions");
-    env.install("fixture_context", "context.so");
+    env.install("fixture_context", "context");
     let manager = env.manager();
     manager.scan().unwrap();
     let hash = hash_for(&manager, "microchat.fixture.context", "1.0.0");
@@ -847,7 +867,7 @@ fn session_message_routing_passes_context_and_records_history() {
 #[test]
 fn persisted_state_records_enabled_and_disabled_identities() {
     let env = TestEnv::new("state_enabled");
-    env.install("fixture_echo_v1", "echo.so");
+    env.install("fixture_echo_v1", "echo");
     let manager = env.manager();
     manager.scan().unwrap();
     let hash = hash_for(&manager, "microchat.fixture.echo", "1.0.0");
@@ -906,7 +926,7 @@ impl HostRuntime for WaitingRuntime {
 #[test]
 fn disabling_plugin_cancels_pending_async_host_call() {
     let env = TestEnv::new("host_call_cancel");
-    env.install("microchat_assistant_chat", "assistant.so");
+    env.install("microchat_assistant_chat", "assistant");
     let runtime = Arc::new(WaitingRuntime::new());
     let manager = Arc::new(
         Manager::new(env.config().with_runtime(runtime.clone())).expect("manager"),

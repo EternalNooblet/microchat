@@ -7,8 +7,7 @@ use microchat_host::shell::{
     startup_lines, ShellSession,
 };
 use microchat_host::{FsEvent, Manager, ManagerConfig, PluginFileView};
-use std::collections::VecDeque;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -33,35 +32,20 @@ enum UiEvent {
     Fs(FsEvent),
 }
 
-struct TerminalGuard {
-    original: libc::termios,
-}
+struct TerminalGuard;
 
 impl TerminalGuard {
     fn enter() -> io::Result<Self> {
-        unsafe {
-            let mut original: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(libc::STDIN_FILENO, &mut original) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut raw = original;
-            raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
-            raw.c_iflag &= !(libc::ICRNL | libc::IXON);
-            raw.c_cc[libc::VMIN] = 1;
-            raw.c_cc[libc::VTIME] = 0;
-            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self { original })
-        }
+        #[cfg(windows)]
+        let _ = crossterm::ansi_support::supports_ansi();
+        crossterm::terminal::enable_raw_mode()?;
+        Ok(Self)
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        unsafe {
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original);
-        }
+        let _ = crossterm::terminal::disable_raw_mode();
     }
 }
 
@@ -180,113 +164,6 @@ impl LineEditor {
     }
 }
 
-fn read_raw_byte(pending: &mut VecDeque<u8>) -> Option<u8> {
-    if let Some(byte) = pending.pop_front() {
-        return Some(byte);
-    }
-    loop {
-        let mut byte: u8 = 0;
-        let read = unsafe {
-            libc::read(
-                libc::STDIN_FILENO,
-                &mut byte as *mut u8 as *mut libc::c_void,
-                1,
-            )
-        };
-        if read == 1 {
-            return Some(byte);
-        }
-        if read == 0 {
-            return None;
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        return None;
-    }
-}
-
-fn input_ready(pending: &VecDeque<u8>, timeout_ms: i32) -> bool {
-    if !pending.is_empty() {
-        return true;
-    }
-    let mut pollfd = libc::pollfd {
-        fd: libc::STDIN_FILENO,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
-    ready > 0 && (pollfd.revents & libc::POLLIN) != 0
-}
-
-fn next_tty_key(pending: &mut VecDeque<u8>) -> Option<Key> {
-    loop {
-        let byte = read_raw_byte(pending)?;
-        match byte {
-            0x03 => return Some(Key::CtrlC),
-            0x04 => return Some(Key::CtrlD),
-            b'\t' => return Some(Key::Tab),
-            b'\r' | b'\n' => return Some(Key::Enter),
-            0x7f | 0x08 => return Some(Key::Backspace),
-            0x1b => {
-                if !input_ready(pending, 25) {
-                    return Some(Key::Escape);
-                }
-                let Some(second) = read_raw_byte(pending) else {
-                    return Some(Key::Escape);
-                };
-                if second == b'[' || second == b'O' {
-                    while let Some(next) = read_raw_byte(pending) {
-                        if (0x40..=0x7e).contains(&next) {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                pending.push_front(second);
-                return Some(Key::Escape);
-            }
-            0x00..=0x1f => continue,
-            0x20..=0x7e => return Some(Key::Char(byte as char)),
-            _ => {
-                let extra = if byte & 0b1110_0000 == 0b1100_0000 {
-                    1
-                } else if byte & 0b1111_0000 == 0b1110_0000 {
-                    2
-                } else if byte & 0b1111_1000 == 0b1111_0000 {
-                    3
-                } else {
-                    0
-                };
-                if extra == 0 {
-                    continue;
-                }
-                let mut bytes = vec![byte];
-                let mut complete = true;
-                for _ in 0..extra {
-                    match read_raw_byte(pending) {
-                        Some(next) => bytes.push(next),
-                        None => {
-                            complete = false;
-                            break;
-                        }
-                    }
-                }
-                if !complete {
-                    return None;
-                }
-                if let Ok(text) = std::str::from_utf8(&bytes) {
-                    if let Some(ch) = text.chars().next() {
-                        return Some(Key::Char(ch));
-                    }
-                }
-                continue;
-            }
-        }
-    }
-}
-
 fn line_input_loop(tx: mpsc::Sender<UiEvent>) {
     let stdin = io::stdin();
     let mut reader = stdin.lock();
@@ -345,11 +222,11 @@ fn print_new_consent_card(shell: &ShellSession, before: Option<String>, after: O
 }
 
 fn interactive_stdin() -> bool {
-    unsafe { libc::isatty(libc::STDIN_FILENO) == 1 }
+    io::stdin().is_terminal()
 }
 
 fn interactive_tui_terminal() -> bool {
-    unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 }
+    io::stdin().is_terminal() && io::stdout().is_terminal()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -409,7 +286,6 @@ fn run_interactive_cli(
     };
 
     editor.redraw(shell.current_consent().is_some());
-    let mut pending = VecDeque::new();
     let mut outcome = CliOutcome::Finished;
 
     'main: loop {
@@ -424,12 +300,45 @@ fn run_interactive_cli(
             outcome = CliOutcome::UiAvailable;
             break 'main;
         }
-        if !input_ready(&pending, 40) {
+        let ready = match crossterm::event::poll(Duration::from_millis(40)) {
+            Ok(ready) => ready,
+            Err(_) => {
+                editor.clear_block();
+                break 'main;
+            }
+        };
+        if !ready {
             continue;
         }
-        let Some(key) = next_tty_key(&mut pending) else {
-            editor.clear_block();
-            break 'main;
+        let key = match crossterm::event::read() {
+            Ok(crossterm::event::Event::Key(event)) => {
+                if event.kind == crossterm::event::KeyEventKind::Release {
+                    continue;
+                }
+                match event.code {
+                    crossterm::event::KeyCode::Char('c')
+                        if event.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
+                    {
+                        Key::CtrlC
+                    }
+                    crossterm::event::KeyCode::Char('d')
+                        if event.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
+                    {
+                        Key::CtrlD
+                    }
+                    crossterm::event::KeyCode::Esc => Key::Escape,
+                    crossterm::event::KeyCode::Tab => Key::Tab,
+                    crossterm::event::KeyCode::Enter => Key::Enter,
+                    crossterm::event::KeyCode::Backspace => Key::Backspace,
+                    crossterm::event::KeyCode::Char(ch) => Key::Char(ch),
+                    _ => continue,
+                }
+            }
+            Ok(_) => continue,
+            Err(_) => {
+                editor.clear_block();
+                break 'main;
+            }
         };
         let consent_active = shell.current_consent().is_some();
         if editor.confirm_exit {

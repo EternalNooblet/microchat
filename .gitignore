@@ -1,3 +1,5 @@
 /target
 /microchat-data
 /plugins/*.so
+/plugins/*.dll
+/plugins/*.dylib

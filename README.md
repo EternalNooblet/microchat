@@ -3,7 +3,7 @@
 [![CI](https://github.com/EternalNooblet/microchat/actions/workflows/ci.yml/badge.svg)](https://github.com/EternalNooblet/microchat/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2021-orange)](https://www.rust-lang.org)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey)]()
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey)]()
 
 A lightweight harness that runs AI assistants in a rich TUI chat where everything is a plugin. Add or remove plugins on the fly without restarting the harness. Everything including the plugins is written in Rust.
 
@@ -18,10 +18,21 @@ cargo test --workspace
 
 Copy the sample plugins into `plugins/` and start the host:
 
+Linux:
+
 ```sh
 cp target/debug/libmicrochat_echo_chat.so plugins/
 cp target/debug/libmicrochat_assistant_chat.so plugins/
 cp target/debug/libmicrochat_microtui.so plugins/
+cargo run -p microchat-host --bin microchat
+```
+
+Windows:
+
+```powershell
+copy target\debug\microchat_echo_chat.dll plugins\
+copy target\debug\microchat_assistant_chat.dll plugins\
+copy target\debug\microchat_microtui.dll plugins\
 cargo run -p microchat-host --bin microchat
 ```
 

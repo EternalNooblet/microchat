@@ -11,7 +11,6 @@ use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -299,9 +298,16 @@ impl DefaultHostRuntime {
         let command =
             Self::utf8_part(&parts, 0, "command").map_err(RuntimeError::InvalidArgument)?;
         Self::check_cancel(cancel)?;
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(&command)
+        let mut command_builder = if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.arg("/C").arg(&command);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(&command);
+            cmd
+        };
+        let mut child = command_builder
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -357,7 +363,7 @@ impl DefaultHostRuntime {
         if status.success() {
             Ok(output)
         } else {
-            let code = status.code().or_else(|| status.signal()).unwrap_or(-1);
+            let code = status.code().unwrap_or(-1);
             Err(RuntimeError::Io(format!(
                 "command failed ({code}): {}",
                 String::from_utf8_lossy(&errors).trim()
@@ -588,9 +594,15 @@ mod tests {
     #[test]
     fn terminal_reports_output_and_failure() {
         let cancel = AtomicBool::new(false);
-        let ok = encode_parts(&[b"printf hello"]);
-        assert_eq!(DefaultHostRuntime::terminal(&ok, &cancel).unwrap(), b"hello");
-        let fail = encode_parts(&[b"echo oops >&2; exit 3"]);
+        let (ok_command, fail_command): (&[u8], &[u8]) = if cfg!(windows) {
+            (b"echo hello", b"echo oops 1>&2 & exit /b 3")
+        } else {
+            (b"printf hello", b"echo oops >&2; exit 3")
+        };
+        let ok = encode_parts(&[ok_command]);
+        let output = DefaultHostRuntime::terminal(&ok, &cancel).unwrap();
+        assert_eq!(String::from_utf8_lossy(&output).trim(), "hello");
+        let fail = encode_parts(&[fail_command]);
         let err = DefaultHostRuntime::terminal(&fail, &cancel).unwrap_err();
         match err {
             RuntimeError::Io(message) => {

@@ -1171,8 +1171,42 @@ fn validate_native_header(bytes: &[u8]) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn validate_native_header(bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() < 2 || &bytes[0..2] != b"MZ" {
+    if bytes.len() < 64 {
+        return Err("file is too small to be a native Windows DLL".into());
+    }
+    if &bytes[0..2] != b"MZ" {
         return Err("not a native Windows PE binary".into());
+    }
+    let e_lfanew = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
+    let Some(pe_end) = e_lfanew.checked_add(24) else {
+        return Err("not a native Windows PE binary: invalid PE header offset".into());
+    };
+    if pe_end > bytes.len() {
+        return Err("not a native Windows PE binary: PE header is out of bounds".into());
+    }
+    if &bytes[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return Err("not a native Windows PE binary: missing PE signature".into());
+    }
+    let machine = u16::from_le_bytes([bytes[e_lfanew + 4], bytes[e_lfanew + 5]]);
+    let expected = match std::env::consts::ARCH {
+        "x86_64" => 0x8664u16,
+        "aarch64" => 0xaa64,
+        "x86" => 0x014c,
+        "arm" => 0x01c0,
+        other => {
+            return Err(format!(
+                "unsupported host architecture {other} for native Windows PE plugin validation"
+            ))
+        }
+    };
+    if machine != expected {
+        return Err(format!(
+            "PE architecture {machine:#06x} does not match host architecture ({expected:#06x})"
+        ));
+    }
+    let characteristics = u16::from_le_bytes([bytes[e_lfanew + 22], bytes[e_lfanew + 23]]);
+    if characteristics & 0x2000 == 0 {
+        return Err("not a native Windows PE DLL: missing DLL characteristic".into());
     }
     Ok(())
 }

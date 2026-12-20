@@ -411,6 +411,22 @@ fn materialize_image(images_dir: &Path, hash: &str, bytes: &[u8]) -> Result<Path
         .map_err(|e| format!("create images dir {}: {e}", images_dir.display()))?;
     let suffix = std::env::consts::DLL_SUFFIX;
     let final_path = images_dir.join(format!("{hash}{suffix}"));
+    match fs::read(&final_path) {
+        Ok(existing) if existing == bytes => return Ok(final_path),
+        Ok(_) => {
+            // On Windows a loaded DLL can be locked and rename cannot replace an
+            // existing destination; only remove a stale image with different
+            // contents there. Unix relies on atomic rename-over-existing below.
+            #[cfg(windows)]
+            fs::remove_file(&final_path).map_err(|e| {
+                format!(
+                    "remove stale snapshot copy {}: {e}",
+                    final_path.display()
+                )
+            })?;
+        }
+        Err(_) => {}
+    }
     let counter = IMAGE_COUNTER.fetch_add(1, Ordering::SeqCst);
     let tmp_path = images_dir.join(format!(".{hash}.{}.{counter}.tmp", std::process::id()));
     fs::write(&tmp_path, bytes)
@@ -646,7 +662,8 @@ impl PluginInstance {
     }
 
     /// Destroys the plugin instance through its tracked entry point and
-    /// unloads the native library with dlclose. Safe only after draining.
+    /// unloads the native library with dlclose (Unix) or FreeLibrary (Windows).
+    /// Safe only after draining.
     pub fn shutdown(&self) {
         if self.shutdown_done.swap(true, Ordering::SeqCst) {
             return;

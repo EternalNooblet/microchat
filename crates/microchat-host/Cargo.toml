@@ -11,5 +11,5 @@ name = "microchat"
 path = "src/bin/microchat.rs"
 
 [dependencies]
-libc = "0.2"
+crossterm = "0.29"
 microchat-api = { path = "../microchat-api" }
