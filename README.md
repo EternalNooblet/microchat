@@ -7,7 +7,7 @@
 
 A lightweight harness that runs AI assistants in a rich TUI chat where everything is a plugin. Add or remove plugins on the fly without restarting the harness. Everything including the plugins is written in Rust.
 
-![microtui running in the Microchat terminal interface](docs/images/microtui-default.png)
+![Microchat TUI demo showing plugins, completion, provider keys, session tabs, and live plugin consent](docs/images/microtui-demo.gif)
 
 ## Build and run
 
