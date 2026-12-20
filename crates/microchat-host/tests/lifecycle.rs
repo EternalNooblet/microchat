@@ -124,7 +124,9 @@ impl TestEnv {
     fn install(&self, lib_name: &str, dest_name: &str) -> PathBuf {
         let src = fixture_path(lib_name);
         let dst = self.plugins.join(dest_name);
-        fs::copy(&src, &dst).unwrap();
+        let tmp = self.plugins.join(format!(".{dest_name}.tmp"));
+        fs::copy(&src, &tmp).unwrap();
+        fs::rename(&tmp, &dst).unwrap();
         dst
     }
 }
