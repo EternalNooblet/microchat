@@ -2,9 +2,9 @@
 //! hot load/update, draining, disable/delete, and capability routing.
 
 use microchat_api::{
-    decode_provider, parse_metadata, ProviderManifest, ABI_VERSION, CAP_CHAT_MESSAGE,
-    CAP_LLM_PROVIDER, METHOD_CHAT_SEND, METHOD_PROVIDER_INFO, Message, PluginMetadata, Role,
-    Session,
+    decode_provider, encode_provider, parse_metadata, ChatJobEvent, ProviderManifest, ABI_VERSION,
+    CAP_CHAT_MESSAGE, CAP_LLM_PROVIDER, HOST_EVENT_CHAT_JOB, METHOD_CHAT_SEND, METHOD_CHAT_START,
+    METHOD_PROVIDER_INFO, STATUS_UNSUPPORTED, Message, PluginMetadata, Role, Session,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -15,7 +15,7 @@ use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::instance::{InstanceInfo, InvokeError, LogEntry, PluginInstance};
+use crate::instance::{HostEvent, InstanceInfo, InvokeError, LogEntry, PluginInstance};
 use crate::provider_broker::{ProviderBroker, ProviderRegistry};
 use crate::runtime::{DefaultHostRuntime, HostRuntime};
 use crate::sha256::sha256_hex;
@@ -234,6 +234,7 @@ pub struct Manager {
     runtime: Arc<dyn HostRuntime>,
     provider_broker: Arc<ProviderRegistry>,
     logs: Arc<Mutex<Vec<LogEntry>>>,
+    host_events: Arc<Mutex<Vec<HostEvent>>>,
     op_lock: Mutex<()>,
     inner: Mutex<Inner>,
     sessions: Mutex<SessionState>,
@@ -267,6 +268,7 @@ impl Manager {
             runtime,
             provider_broker: Arc::new(ProviderRegistry::new()),
             logs: Arc::new(Mutex::new(Vec::new())),
+            host_events: Arc::new(Mutex::new(Vec::new())),
             op_lock: Mutex::new(()),
             inner: Mutex::new(Inner {
                 state,
@@ -625,6 +627,7 @@ impl Manager {
             self.provider_broker.clone(),
             self.data_dir.clone(),
             self.logs.clone(),
+            self.host_events.clone(),
         ) {
             Ok(inst) => inst,
             Err(error) => {
@@ -1071,6 +1074,161 @@ impl Manager {
 
     pub fn chat_send(&self, message: &str) -> Vec<RouteResult> {
         self.route_capability(CAP_CHAT_MESSAGE, METHOD_CHAT_SEND, message.as_bytes())
+    }
+
+    /// Returns and clears queued host events posted by plugins or fallback
+    /// chat workers. Non-blocking and only called by host loops.
+    pub fn drain_host_events(&self) -> Vec<HostEvent> {
+        std::mem::take(&mut *lock_unpoisoned(&self.host_events))
+    }
+
+    fn push_chat_event(
+        events: &Arc<Mutex<Vec<HostEvent>>>,
+        plugin: &str,
+        version: &str,
+        event: &ChatJobEvent,
+    ) {
+        if let Ok(payload) = encode_provider(event) {
+            lock_unpoisoned(events).push(HostEvent {
+                plugin: plugin.to_string(),
+                version: version.to_string(),
+                kind: HOST_EVENT_CHAT_JOB,
+                payload,
+            });
+        }
+    }
+
+    pub fn append_assistant_message(&self, session_id: u64, content: &str) -> bool {
+        let mut state = lock_unpoisoned(&self.sessions);
+        if !state.sessions.contains_key(&session_id) {
+            return false;
+        }
+        state.next_message_id = state.next_message_id.wrapping_add(1).max(1);
+        let id = state.next_message_id;
+        if let Some(session) = state.sessions.get_mut(&session_id) {
+            session.messages.push(Message {
+                id,
+                session_id,
+                role: Role::Assistant,
+                content: content.to_string(),
+            });
+        }
+        true
+    }
+
+    /// Starts a prompt for a session. Chat plugins that support
+    /// `METHOD_CHAT_START` run it asynchronously and report progress/result
+    /// events; others fall back to a host worker thread so the UI never
+    /// blocks. Returns the user message id and number of dispatched plugins.
+    pub fn start_session_message(
+        &self,
+        session_id: u64,
+        content: &str,
+    ) -> Result<(u64, usize), ManagerError> {
+        let message_id = {
+            let mut state = lock_unpoisoned(&self.sessions);
+            if !state.sessions.contains_key(&session_id) {
+                return Err(ManagerError::UnknownSession(session_id));
+            }
+            state.next_message_id = state.next_message_id.wrapping_add(1).max(1);
+            let id = state.next_message_id;
+            if let Some(session) = state.sessions.get_mut(&session_id) {
+                session.messages.push(Message {
+                    id,
+                    session_id,
+                    role: Role::User,
+                    content: content.to_string(),
+                });
+            }
+            id
+        };
+        let instances = self.active_instances_with(CAP_CHAT_MESSAGE);
+        let mut dispatched = 0usize;
+        for inst in instances {
+            let plugin = inst.info.identity.clone();
+            let version = inst.info.version.clone();
+            match inst.invoke(
+                CAP_CHAT_MESSAGE,
+                METHOD_CHAT_START,
+                content.as_bytes(),
+                session_id,
+                message_id,
+            ) {
+                Ok(_job) => dispatched += 1,
+                Err(error) if error.status == STATUS_UNSUPPORTED => {
+                    dispatched += 1;
+                    let events = self.host_events.clone();
+                    let payload = content.as_bytes().to_vec();
+                    let worker_plugin = plugin.clone();
+                    let worker_version = version.clone();
+                    let spawned = thread::Builder::new()
+                        .name("microchat-chat-send".into())
+                        .spawn(move || {
+                            let event = match inst.invoke(
+                                CAP_CHAT_MESSAGE,
+                                METHOD_CHAT_SEND,
+                                &payload,
+                                session_id,
+                                message_id,
+                            ) {
+                                Ok(bytes) => ChatJobEvent {
+                                    job_id: 0,
+                                    session_id,
+                                    message_id,
+                                    stage: String::new(),
+                                    done: true,
+                                    ok: true,
+                                    reply: String::from_utf8_lossy(&bytes).into_owned(),
+                                    error: String::new(),
+                                    stats: None,
+                                },
+                                Err(error) => ChatJobEvent {
+                                    job_id: 0,
+                                    session_id,
+                                    message_id,
+                                    stage: String::new(),
+                                    done: true,
+                                    ok: false,
+                                    reply: String::new(),
+                                    error: error.to_string(),
+                                    stats: None,
+                                },
+                            };
+                            Self::push_chat_event(&events, &worker_plugin, &worker_version, &event);
+                        });
+                    if spawned.is_err() {
+                        let event = ChatJobEvent {
+                            job_id: 0,
+                            session_id,
+                            message_id,
+                            stage: String::new(),
+                            done: true,
+                            ok: false,
+                            reply: String::new(),
+                            error: "failed to start chat worker".into(),
+                            stats: None,
+                        };
+                        Self::push_chat_event(&self.host_events, &plugin, &version, &event);
+                    }
+                }
+                Err(error) => {
+                    dispatched += 1;
+                    let event = ChatJobEvent {
+                        job_id: 0,
+                        session_id,
+                        message_id,
+                        stage: String::new(),
+                        done: true,
+                        ok: false,
+                        reply: String::new(),
+                        error: error.to_string(),
+                        stats: None,
+                    };
+                    Self::push_chat_event(&self.host_events, &plugin, &version, &event);
+                }
+            }
+        }
+        Ok((message_id, dispatched))
     }
 
     pub fn send_session_message(

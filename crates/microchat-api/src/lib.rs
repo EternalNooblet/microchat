@@ -10,7 +10,7 @@ mod ui;
 pub use provider::*;
 pub use ui::*;
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 pub const METADATA_FORMAT_VERSION: u32 = 1;
 pub const METADATA_MAGIC: [u8; 8] = *b"MCHATPL1";
 
@@ -58,11 +58,17 @@ pub const HOST_CAP_SECRETS: u32 = 5;
 pub const HOST_CAP_STORAGE: u32 = 6;
 pub const HOST_CAP_PROVIDER: u32 = 7;
 
+/// Host notification kinds sent by plugins through the notify callback.
+pub const HOST_EVENT_CHAT_JOB: u32 = 1;
+
 /// Capability methods.
 pub const METHOD_CHAT_SEND: u32 = 1;
 /// Host-initiated provider control commands (`/providers`, `/provider`,
-/// `/model`) routed to chat plugins; unsupported plugins ignore them.
+/// `/model`, session inheritance) routed to chat plugins; unsupported plugins
+/// ignore them.
 pub const METHOD_CHAT_CONTROL: u32 = 2;
+/// Start an asynchronous chat request; returns an opaque job id.
+pub const METHOD_CHAT_START: u32 = 3;
 pub const METHOD_UI_TICK: u32 = 1;
 /// Provider plugin methods.
 pub const METHOD_PROVIDER_INFO: u32 = 1;
@@ -443,6 +449,16 @@ pub struct HostApi {
         Option<extern "C" fn(ctx: *mut std::ffi::c_void, invocation_id: u64) -> i32>,
     pub free_host_buffer:
         Option<extern "C" fn(ctx: *mut std::ffi::c_void, ptr: *mut u8, len: usize, cap: usize)>,
+    /// Posts a host event (kind + payload). The callback is non-blocking and
+    /// only queues data for the host loop; plugins must not use it for polling.
+    pub notify: Option<
+        extern "C" fn(
+            ctx: *mut std::ffi::c_void,
+            kind: u32,
+            ptr: *const u8,
+            len: usize,
+        ) -> i32,
+    >,
 }
 
 unsafe impl Send for HostApi {}

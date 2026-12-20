@@ -10,7 +10,7 @@ pub mod sha256;
 pub mod shell;
 pub mod state;
 
-pub use instance::{InstanceInfo, InvokeError, LogEntry, PluginInstance};
+pub use instance::{HostEvent, InstanceInfo, InvokeError, LogEntry, PluginInstance};
 pub use manager::{
     ActivePluginView, ConsentStatus, DeleteOutcome, FsEvent, InvalidPluginFile, Manager,
     ManagerConfig, ManagerError, ManagerWatcher, PluginFileView, ProviderKeyInfo, RouteResult,

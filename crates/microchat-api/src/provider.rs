@@ -74,6 +74,30 @@ pub struct ProviderHttpResponse {
     pub body: String,
 }
 
+/// Token usage reported by an LLM provider.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderUsage {
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+}
+
+impl ProviderUsage {
+    pub fn normalized(mut self) -> Self {
+        if self.total_tokens == 0 {
+            self.total_tokens = self.prompt_tokens.saturating_add(self.completion_tokens);
+        }
+        self
+    }
+}
+
 /// Normalized chat result returned by `METHOD_PROVIDER_PARSE_RESPONSE`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderChatResponse {
@@ -84,6 +108,53 @@ pub struct ProviderChatResponse {
     pub error: String,
     #[serde(default)]
     pub model: String,
+    #[serde(default)]
+    pub finish_reason: String,
+    #[serde(default)]
+    pub response_id: String,
+    #[serde(default)]
+    pub usage: ProviderUsage,
+}
+
+/// Stats for one completed llm chat request, prepared by `microproviders`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChatRequestStats {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub requested_model: String,
+    pub model: String,
+    pub duration_ms: u64,
+    pub attempts: u32,
+    pub http_status: u16,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cached_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub tokens_per_second: f64,
+    pub finish_reason: String,
+    pub response_id: String,
+}
+
+/// Progress/result event for an asynchronous chat job, sent by a chat plugin
+/// through the host notification callback.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChatJobEvent {
+    pub job_id: u64,
+    pub session_id: u64,
+    pub message_id: u64,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub reply: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub stats: Option<ChatRequestStats>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

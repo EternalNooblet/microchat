@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -153,6 +153,9 @@ struct RecordedRequest {
 struct MockInner {
     requests: Mutex<Vec<RecordedRequest>>,
     retry_once: AtomicBool,
+    delay_ms: AtomicU64,
+    active_http: AtomicU64,
+    max_http: AtomicU64,
 }
 
 #[derive(Clone, Default)]
@@ -167,6 +170,14 @@ impl MockRuntime {
 
     fn retry_next_request(&self) {
         self.inner.retry_once.store(true, Ordering::SeqCst);
+    }
+
+    fn set_delay_ms(&self, delay_ms: u64) {
+        self.inner.delay_ms.store(delay_ms, Ordering::SeqCst);
+    }
+
+    fn max_concurrent_http(&self) -> u64 {
+        self.inner.max_http.load(Ordering::SeqCst)
     }
 }
 
@@ -192,6 +203,13 @@ impl HostRuntime for MockRuntime {
             HOST_CAP_HTTP => {
                 let parts = decode_parts(request.payload)
                     .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?;
+                let delay = self.inner.delay_ms.load(Ordering::SeqCst);
+                let active = self.inner.active_http.fetch_add(1, Ordering::SeqCst) + 1;
+                self.inner.max_http.fetch_max(active, Ordering::SeqCst);
+                if delay > 0 {
+                    std::thread::sleep(Duration::from_millis(delay));
+                }
+                self.inner.active_http.fetch_sub(1, Ordering::SeqCst);
                 if parts.len() != 4 {
                     return Err(RuntimeError::InvalidArgument(
                         "mock HTTP expects structured [method, url, headers, body]".into(),
@@ -301,8 +319,14 @@ fn header_value(headers: &str, name: &str) -> Option<String> {
     })
 }
 
-fn control(manager: &Manager, payload: &str) -> String {
-    let results = manager.route_capability(CAP_CHAT_MESSAGE, METHOD_CHAT_CONTROL, payload.as_bytes());
+fn control(manager: &Manager, session_id: u64, payload: &str) -> String {
+    let results = manager.route_capability_with_context(
+        CAP_CHAT_MESSAGE,
+        METHOD_CHAT_CONTROL,
+        payload.as_bytes(),
+        session_id,
+        0,
+    );
     assert_eq!(results.len(), 1);
     let bytes = results[0].result.as_ref().expect("control result");
     String::from_utf8_lossy(bytes).into_owned()
@@ -355,7 +379,7 @@ fn providers_are_inert_until_microproviders_and_keys_are_ready() {
     set_key(&mut shell, "commandcode-goat", "synthetic-commandcode-key");
 
     // An unapproved provider is neither listed nor called.
-    let providers = control(&manager, "providers");
+    let providers = control(&manager, session_id, "providers");
     assert!(providers.contains("opencode-go"));
     assert!(providers.contains("key: set"));
     assert!(!providers.contains("commandcode-goat"));
@@ -396,12 +420,13 @@ fn providers_are_inert_until_microproviders_and_keys_are_ready() {
     assert_eq!(body["messages"][0]["role"], "user");
     assert_eq!(body["messages"][0]["content"], "hello");
 
-    // Now approve the second provider; auto selection prefers the sorted
-    // active provider identity when both keys are present.
+    // Now approve the second provider and explicitly select it; selection is
+    // per-session.
     accept(&manager, "microchat.providers.commandcode-goat");
-    let providers = control(&manager, "providers");
+    let providers = control(&manager, session_id, "providers");
     assert!(providers.contains("commandcode-goat"));
     assert!(providers.contains("opencode-go"));
+    control(&manager, session_id, "provider commandcode-goat");
     assert_eq!(
         chat(&manager, session_id, "hello again").unwrap(),
         "commandcode reply"
@@ -422,7 +447,7 @@ fn providers_are_inert_until_microproviders_and_keys_are_ready() {
     assert_eq!(body["stream"], false);
 
     // Explicit provider selection switches back without restarting plugins.
-    let selected = control(&manager, "provider opencode-go");
+    let selected = control(&manager, session_id, "provider opencode-go");
     assert!(selected.contains("Selected provider: OpenCode Go"));
     let response = shell.submit_line("/provider opencode-go");
     assert!(response.messages[0].text.contains("Selected provider"));
@@ -430,6 +455,7 @@ fn providers_are_inert_until_microproviders_and_keys_are_ready() {
     // A fresh session keeps stable session headers and full conversation
     // history across messages.
     let history_session = manager.create_session("history");
+    control(&manager, history_session, "provider opencode-go");
     assert_eq!(
         chat(&manager, history_session, "first message").unwrap(),
         "opencode reply"
@@ -459,8 +485,8 @@ fn providers_are_inert_until_microproviders_and_keys_are_ready() {
     assert_eq!(messages[2]["role"], "user");
     assert_eq!(messages[2]["content"], "second message");
 
-    // Model override is common microproviders state and reaches the provider.
-    let selected = control(&manager, "model deepseek-v4-pro");
+    // Model override is per-session and reaches the provider.
+    let selected = control(&manager, history_session, "model deepseek-v4-pro");
     assert!(selected.contains("Selected model: deepseek-v4-pro"));
     assert_eq!(
         chat(&manager, history_session, "third message").unwrap(),
@@ -487,7 +513,7 @@ fn providers_are_inert_until_microproviders_and_keys_are_ready() {
     manager
         .disable_identity("microchat.providers.opencode-go")
         .unwrap();
-    let providers = control(&manager, "providers");
+    let providers = control(&manager, history_session, "providers");
     assert!(!providers.contains("opencode-go"));
     assert!(providers.contains("commandcode-goat"));
     let before = mock.requests().len();
@@ -497,7 +523,7 @@ fn providers_are_inert_until_microproviders_and_keys_are_ready() {
 
     // Select the remaining provider, then disable microproviders: provider
     // plugins remain approved/active but become inert.
-    control(&manager, "provider commandcode-goat");
+    control(&manager, history_session, "provider commandcode-goat");
     assert_eq!(
         chat(&manager, history_session, "via commandcode").unwrap(),
         "commandcode reply"
@@ -532,10 +558,10 @@ fn missing_key_is_reported_and_control_fallback_without_microproviders() {
     assert!(error.contains("/key"));
     assert!(mock.requests().is_empty());
 
-    let providers = control(&manager, "providers");
+    let providers = control(&manager, session, "providers");
     assert!(providers.contains("key: missing"));
 
-    control(&manager, "provider opencode-go");
+    control(&manager, session, "provider opencode-go");
     let error = chat(&manager, session, "hello again").unwrap_err();
     assert!(error.contains("API key for OpenCode Go is not set"));
     assert!(error.contains("/key opencode-go"));
@@ -645,5 +671,134 @@ fn provider_broker_denies_plugins_without_the_permission() {
     let error = results[0].result.as_ref().unwrap_err();
     assert_eq!(error.status, STATUS_PERMISSION_DENIED);
     assert!(error.message.contains("provider permission"));
+    let _ = env;
+}
+
+fn pump_until_all_idle(shell: &mut ShellSession) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let _ = shell.pump_events();
+        let snapshot = shell.ui_snapshot();
+        if !snapshot.tabs.iter().any(|tab| tab.busy) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for async chat jobs"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn shell_async_prompt_new_tab_inherits_provider_model_and_shows_stats() {
+    let env = TestEnv::new("async-shell");
+    let mock = MockRuntime::default();
+    env.install("microchat_microproviders", "microproviders");
+    env.install("microchat_provider_opencode_go", "provider-opencode-go");
+    let manager = env.manager(Arc::new(mock.clone()));
+    manager.scan().unwrap();
+    accept(&manager, "microchat.providers.opencode-go");
+    accept(&manager, "microchat.microproviders");
+    let mut shell = ShellSession::new(manager.clone());
+    let first_session = shell.ui_snapshot().session_id;
+    set_key(&mut shell, "opencode-go", "synthetic-opencode-key");
+    let response = shell.submit_line("/provider opencode-go");
+    assert!(response.messages[0].text.contains("Selected provider"));
+    let response = shell.submit_line("/model deepseek-v4-pro");
+    assert!(response.messages[0].text.contains("Selected model"));
+
+    let response = shell.submit_line("hello async");
+    assert!(response.messages.is_empty());
+    assert!(shell.is_active_busy());
+    let snapshot = shell.ui_snapshot();
+    assert!(snapshot.tabs[0].busy);
+    assert!(snapshot.activity.is_some());
+    assert!(snapshot
+        .transcript
+        .iter()
+        .any(|entry| entry.text == "> hello async"));
+    // Progress and completion arrive as events, never a blocking send.
+    pump_until_all_idle(&mut shell);
+    let snapshot = shell.ui_snapshot();
+    assert!(!snapshot.tabs[0].busy);
+    assert!(snapshot.activity.is_none());
+    assert!(snapshot
+        .transcript
+        .iter()
+        .any(|entry| entry.text.contains("opencode reply")));
+    let stats = snapshot
+        .transcript
+        .iter()
+        .find(|entry| entry.text.contains("10 in / 2 out / 12 tok"))
+        .expect("stats line");
+    assert!(stats.text.contains("opencode-go"));
+    assert!(stats.text.contains("stop"));
+    let request = mock.requests().pop().unwrap();
+    let body: Value = serde_json::from_str(&request.body).unwrap();
+    assert_eq!(body["model"], "deepseek-v4-pro");
+
+    // /new creates a tab that inherits the current provider/model, and chat
+    // history/transcript stay isolated per tab.
+    let response = shell.submit_line("/new");
+    assert!(response.messages[0].text.contains("Session 2"));
+    let snapshot = shell.ui_snapshot();
+    assert_eq!(snapshot.tabs.len(), 2);
+    assert!(snapshot.tabs[1].active);
+    assert_ne!(snapshot.session_id, first_session);
+    shell.submit_line("second tab prompt");
+    pump_until_all_idle(&mut shell);
+    let request = mock.requests().pop().unwrap();
+    let body: Value = serde_json::from_str(&request.body).unwrap();
+    assert_eq!(body["model"], "deepseek-v4-pro");
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(body["messages"][0]["content"], "second tab prompt");
+    let snapshot = shell.ui_snapshot();
+    assert!(snapshot
+        .transcript
+        .iter()
+        .any(|entry| entry.text.contains("10 in / 2 out / 12 tok")));
+    assert!(!snapshot.transcript.iter().any(|entry| entry.text.contains("hello async")));
+    assert!(shell.activate_tab(first_session));
+    let first = shell.ui_snapshot();
+    assert!(first.transcript.iter().any(|entry| entry.text == "> hello async"));
+    assert!(!first.transcript.iter().any(|entry| entry.text.contains("second tab prompt")));
+    let _ = env;
+}
+
+#[test]
+fn tabs_run_async_prompts_concurrently_without_blocking_each_other() {
+    let env = TestEnv::new("async-concurrent");
+    let mock = MockRuntime::default();
+    env.install("microchat_microproviders", "microproviders");
+    env.install("microchat_provider_opencode_go", "provider-opencode-go");
+    let manager = env.manager(Arc::new(mock.clone()));
+    manager.scan().unwrap();
+    accept(&manager, "microchat.providers.opencode-go");
+    accept(&manager, "microchat.microproviders");
+    let mut shell = ShellSession::new(manager.clone());
+    set_key(&mut shell, "opencode-go", "synthetic-opencode-key");
+    shell.submit_line("/provider opencode-go");
+    mock.set_delay_ms(150);
+
+    shell.submit_line("first tab prompt");
+    assert!(shell.ui_snapshot().tabs[0].busy);
+    // A control command and another tab's prompt must not wait for the first
+    // HTTP request to finish.
+    let response = shell.submit_line("/new");
+    assert!(response.messages[0].text.contains("Session 2"));
+    shell.submit_line("second tab prompt");
+    let snapshot = shell.ui_snapshot();
+    assert_eq!(snapshot.tabs.len(), 2);
+    assert!(snapshot.tabs.iter().all(|tab| tab.busy));
+    pump_until_all_idle(&mut shell);
+    assert_eq!(mock.max_concurrent_http(), 2);
+    assert_eq!(mock.requests().len(), 2);
+    let snapshot = shell.ui_snapshot();
+    assert!(snapshot.transcript.iter().any(|entry| entry.text.contains("opencode reply")));
+    assert!(snapshot
+        .transcript
+        .iter()
+        .any(|entry| entry.text.contains("tok")));
     let _ = env;
 }

@@ -103,6 +103,36 @@ fn error_message(value: &Value, status: u16, raw_body: &str) -> String {
     format!("OpenCode Go HTTP {status}: {detail}")
 }
 
+fn parse_usage(parsed: &Value) -> ProviderUsage {
+    let usage = parsed.get("usage");
+    let field = |value: Option<&Value>, key: &str| {
+        value
+            .and_then(|v| v.get(key))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let detail = |key: &str| usage.and_then(|u| u.get(key));
+    let prompt_tokens = field(usage, "prompt_tokens");
+    let completion_tokens = field(usage, "completion_tokens");
+    let total_tokens = field(usage, "total_tokens");
+    let cached_tokens = detail("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| field(usage, "prompt_cache_hit_tokens"));
+    let reasoning_tokens = detail("completion_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    ProviderUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        cached_tokens,
+        reasoning_tokens,
+    }
+    .normalized()
+}
+
 fn parse_response(response: &ProviderHttpResponse) -> ProviderChatResponse {
     let parsed: Value = match serde_json::from_str(&response.body) {
         Ok(value) => value,
@@ -112,6 +142,9 @@ fn parse_response(response: &ProviderHttpResponse) -> ProviderChatResponse {
                 content: String::new(),
                 error: error_message(&Value::Null, response.status, &response.body),
                 model: String::new(),
+                finish_reason: String::new(),
+                response_id: String::new(),
+                usage: ProviderUsage::default(),
             }
         }
     };
@@ -121,6 +154,9 @@ fn parse_response(response: &ProviderHttpResponse) -> ProviderChatResponse {
             content: String::new(),
             error: error_message(&parsed, response.status, &response.body),
             model: String::new(),
+            finish_reason: String::new(),
+            response_id: String::new(),
+            usage: ProviderUsage::default(),
         };
     }
     if let Some(error) = parsed.get("error").filter(|error| !error.is_null()) {
@@ -131,6 +167,9 @@ fn parse_response(response: &ProviderHttpResponse) -> ProviderChatResponse {
             content: String::new(),
             error: message,
             model: String::new(),
+            finish_reason: String::new(),
+            response_id: String::new(),
+            usage: ProviderUsage::default(),
         };
     }
     let message = parsed
@@ -156,6 +195,9 @@ fn parse_response(response: &ProviderHttpResponse) -> ProviderChatResponse {
             content: String::new(),
             error: "OpenCode Go returned an empty reply".into(),
             model: String::new(),
+            finish_reason: String::new(),
+            response_id: String::new(),
+            usage: ProviderUsage::default(),
         };
     }
     ProviderChatResponse {
@@ -167,6 +209,17 @@ fn parse_response(response: &ProviderHttpResponse) -> ProviderChatResponse {
             .and_then(Value::as_str)
             .unwrap_or(DEFAULT_MODEL)
             .to_string(),
+        finish_reason: parsed
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        response_id: parsed
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        usage: parse_usage(&parsed),
     }
 }
 
@@ -272,14 +325,55 @@ mod tests {
         let success = parse_response(&ProviderHttpResponse {
             status: 200,
             body: json!({
+                "id": "chatcmpl-123",
                 "model": "deepseek-v4.1-flash",
-                "choices": [{"message": {"role": "assistant", "content": "hi there"}}]
+                "choices": [{
+                    "message": {"role": "assistant", "content": "hi there"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 30,
+                    "total_tokens": 150,
+                    "prompt_tokens_details": {"cached_tokens": 64},
+                    "completion_tokens_details": {"reasoning_tokens": 7}
+                }
             })
             .to_string(),
         });
         assert!(success.ok);
         assert_eq!(success.content, "hi there");
         assert_eq!(success.model, "deepseek-v4.1-flash");
+        assert_eq!(success.finish_reason, "stop");
+        assert_eq!(success.response_id, "chatcmpl-123");
+        assert_eq!(success.usage.prompt_tokens, 120);
+        assert_eq!(success.usage.completion_tokens, 30);
+        assert_eq!(success.usage.total_tokens, 150);
+        assert_eq!(success.usage.cached_tokens, 64);
+        assert_eq!(success.usage.reasoning_tokens, 7);
+
+        let normalized = parse_response(&ProviderHttpResponse {
+            status: 200,
+            body: json!({
+                "id": "chatcmpl-456",
+                "choices": [{
+                    "message": {"role": "assistant", "content": "hi again"},
+                    "finish_reason": "length"
+                }],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 25,
+                    "prompt_cache_hit_tokens": 40
+                }
+            })
+            .to_string(),
+        });
+        assert!(normalized.ok);
+        assert_eq!(normalized.finish_reason, "length");
+        assert_eq!(normalized.response_id, "chatcmpl-456");
+        assert_eq!(normalized.usage.total_tokens, 125);
+        assert_eq!(normalized.usage.cached_tokens, 40);
+        assert_eq!(normalized.usage.clone().normalized().total_tokens, 125);
 
         let entitlement = parse_response(&ProviderHttpResponse {
             status: 403,
@@ -295,11 +389,17 @@ mod tests {
         assert!(!entitlement.ok);
         assert!(entitlement.error.contains("OpenCode Go subscription required."));
         assert!(entitlement.error.contains("403"));
+        assert_eq!(entitlement.finish_reason, "");
+        assert_eq!(entitlement.response_id, "");
+        assert_eq!(entitlement.usage, ProviderUsage::default());
 
         let empty = parse_response(&ProviderHttpResponse {
             status: 200,
             body: json!({"choices": [{"message": {"content": ""}}]}).to_string(),
         });
         assert!(!empty.ok);
+        assert_eq!(empty.finish_reason, "");
+        assert_eq!(empty.response_id, "");
+        assert_eq!(empty.usage, ProviderUsage::default());
     }
 }

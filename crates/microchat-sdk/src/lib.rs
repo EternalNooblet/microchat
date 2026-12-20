@@ -112,6 +112,7 @@ impl Host {
             || host.call_cancel.is_none()
             || host.is_cancelled.is_none()
             || host.free_host_buffer.is_none()
+            || host.notify.is_none()
         {
             return Err(HostCallError::InvalidHost);
         }
@@ -126,6 +127,20 @@ impl Host {
         if let Some(log) = self.table().log {
             let msg = msg.as_ref();
             log(self.table().ctx, level, msg.as_ptr(), msg.len());
+        }
+    }
+
+    pub fn notify(&self, kind: u32, payload: &[u8]) -> Result<(), HostCallError> {
+        let table = self.table();
+        let notify = table.notify.ok_or(HostCallError::InvalidHost)?;
+        let status = notify(table.ctx, kind, payload.as_ptr(), payload.len());
+        if status == STATUS_OK {
+            Ok(())
+        } else {
+            Err(HostCallError::Host {
+                status,
+                message: String::new(),
+            })
         }
     }
 

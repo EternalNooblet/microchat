@@ -16,6 +16,7 @@ use ratatui::widgets::{
 };
 use ratatui::{Frame, Terminal};
 use ratatui_crossterm::CrosstermBackend;
+use std::collections::HashMap;
 use std::io::{self, Stdout};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -24,6 +25,7 @@ use unicode_width::UnicodeWidthChar;
 pub type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
 const TICK_INTERVAL: Duration = Duration::from_millis(50);
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const CONSENT_PROMPT: &str = "Accept [y] / Deny [n] / later [Enter]:";
 const INPUT_HINT: &str =
     "Tab complete commands & paths · ↑↓ history · PgUp/PgDn scroll · Enter send · F2 panels · Ctrl-C twice to exit";
@@ -36,6 +38,16 @@ struct CompletionMenu {
     selected: usize,
 }
 
+#[derive(Clone, Debug, Default)]
+struct TabDraft {
+    input: LineInput,
+    completion: Option<CompletionMenu>,
+    notice: Option<String>,
+    history: Vec<String>,
+    history_index: Option<usize>,
+    history_draft: String,
+}
+
 pub struct App {
     input: LineInput,
     completion: Option<CompletionMenu>,
@@ -45,6 +57,9 @@ pub struct App {
     history: Vec<String>,
     history_index: Option<usize>,
     history_draft: String,
+    tab_drafts: HashMap<u64, TabDraft>,
+    active_session: Option<u64>,
+    tick: u64,
     transcript_auto_follow: bool,
     transcript_scroll: usize,
     transcript_viewport: usize,
@@ -70,6 +85,9 @@ impl App {
             history: Vec::new(),
             history_index: None,
             history_draft: String::new(),
+            tab_drafts: HashMap::new(),
+            active_session: None,
+            tick: 0,
             transcript_auto_follow: true,
             transcript_scroll: 0,
             transcript_viewport: 0,
@@ -87,6 +105,7 @@ impl App {
         terminal: &mut TuiTerminal,
         snapshot: &UiSnapshot,
     ) -> io::Result<UiAction> {
+        self.sync_tab(snapshot);
         self.sync_consent(snapshot);
         self.sync_key_picker(snapshot);
         let deadline = Instant::now() + TICK_INTERVAL;
@@ -134,6 +153,44 @@ impl App {
         }
     }
 
+    fn sync_tab(&mut self, snapshot: &UiSnapshot) {
+        let session = snapshot.session_id;
+        if self.active_session == Some(session) {
+            return;
+        }
+        if let Some(previous) = self.active_session {
+            let draft = self.take_current_draft();
+            self.tab_drafts.insert(previous, draft);
+        }
+        let draft = self.tab_drafts.remove(&session).unwrap_or_default();
+        self.restore_draft(draft);
+        self.active_session = Some(session);
+    }
+
+    fn take_current_draft(&mut self) -> TabDraft {
+        TabDraft {
+            input: std::mem::take(&mut self.input),
+            completion: self.completion.take(),
+            notice: self.notice.take(),
+            history: std::mem::take(&mut self.history),
+            history_index: self.history_index.take(),
+            history_draft: std::mem::take(&mut self.history_draft),
+        }
+    }
+
+    fn restore_draft(&mut self, draft: TabDraft) {
+        self.input = draft.input;
+        self.completion = draft.completion;
+        self.notice = draft.notice;
+        self.history = draft.history;
+        self.history_index = draft.history_index;
+        self.history_draft = draft.history_draft;
+    }
+
+    fn spinner(&self) -> &'static str {
+        SPINNER[(self.tick as usize) % SPINNER.len()]
+    }
+
     fn sync_consent(&mut self, snapshot: &UiSnapshot) {
         let current = if let Some(card) = snapshot.consent.as_ref() {
             Some(card.hash.clone())
@@ -175,6 +232,7 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent, snapshot: &UiSnapshot) -> Option<UiAction> {
+        self.sync_tab(snapshot);
         self.sync_key_picker(snapshot);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -238,6 +296,14 @@ impl App {
                     return Some(UiAction::submit(""));
                 }
                 _ => return None,
+            }
+        }
+
+        if !consent_active && ctrl {
+            match key.code {
+                KeyCode::PageUp => return self.cycle_tab(snapshot, false),
+                KeyCode::PageDown => return self.cycle_tab(snapshot, true),
+                _ => {}
             }
         }
 
@@ -387,6 +453,24 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    fn cycle_tab(&mut self, snapshot: &UiSnapshot, forward: bool) -> Option<UiAction> {
+        let tabs = &snapshot.tabs;
+        if tabs.len() <= 1 {
+            return None;
+        }
+        let current = tabs
+            .iter()
+            .position(|tab| tab.active)
+            .or_else(|| tabs.iter().position(|tab| tab.session_id == snapshot.session_id))
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % tabs.len()
+        } else {
+            (current + tabs.len() - 1) % tabs.len()
+        };
+        Some(UiAction::select_tab(tabs[next].session_id.to_string()))
     }
 
     fn handle_scroll_key(&mut self, key: KeyEvent) -> Option<UiAction> {
@@ -587,12 +671,13 @@ impl App {
     }
 
     fn render(&mut self, frame: &mut Frame, snapshot: &UiSnapshot) {
+        self.sync_tab(snapshot);
         self.sync_key_picker(snapshot);
         let area = frame.area();
         if area.width == 0 || area.height == 0 {
             return;
         }
-        if area.height < 6 {
+        if area.height < 8 {
             let text = "microtui: terminal too small";
             frame.render_widget(
                 Paragraph::new(text),
@@ -600,17 +685,21 @@ impl App {
             );
             return;
         }
+        self.tick = self.tick.wrapping_add(1);
         let chunks = Layout::vertical([
             Constraint::Length(1),
-            Constraint::Min(3),
+            Constraint::Length(1),
+            Constraint::Min(2),
             Constraint::Length(4),
         ])
         .split(area);
         let header_area = chunks[0];
-        let body_area = chunks[1];
-        let input_area = chunks[2];
+        let tabs_area = chunks[1];
+        let body_area = chunks[2];
+        let input_area = chunks[3];
 
         self.render_header(frame, header_area, snapshot);
+        self.render_tabs(frame, tabs_area, snapshot);
 
         if self.panels_visible && body_area.width >= 92 {
             let body = Layout::horizontal([
@@ -678,6 +767,101 @@ impl App {
             Paragraph::new(Line::from(Span::styled(line, style))),
             area,
         );
+    }
+
+    fn render_tabs(&self, frame: &mut Frame, area: Rect, snapshot: &UiSnapshot) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let width = area.width as usize;
+        frame.render_widget(
+            Block::new().style(Style::default().bg(Color::Rgb(18, 22, 30))),
+            area,
+        );
+        let row = Rect::new(area.x, area.y, area.width, 1);
+        if snapshot.tabs.is_empty() {
+            let label = truncate_to_width(&format!(" Session {}", snapshot.session_id), width);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    label,
+                    Style::default().fg(Color::Gray),
+                ))),
+                row,
+            );
+            return;
+        }
+
+        let tabs = &snapshot.tabs;
+        let tab_count = tabs.len();
+        let active_index = tabs
+            .iter()
+            .position(|tab| tab.active)
+            .or_else(|| tabs.iter().position(|tab| tab.session_id == snapshot.session_id))
+            .unwrap_or(0);
+        let nominal = if tab_count == 1 {
+            width
+        } else {
+            (width / tab_count).clamp(4, 24).min(width)
+        };
+        let capacity = (width / nominal.max(1)).max(1);
+        let (start, end) = if tab_count <= capacity {
+            (0, tab_count)
+        } else {
+            let start = active_index
+                .saturating_sub(capacity / 2)
+                .min(tab_count - capacity);
+            (start, start + capacity)
+        };
+
+        let spinner = self.spinner();
+        let mut spans: Vec<Span> = Vec::new();
+        let mut used = 0usize;
+        for tab in &tabs[start..end] {
+            let remaining = width.saturating_sub(used);
+            if remaining == 0 {
+                break;
+            }
+            let budget = nominal.min(remaining);
+            let title = if tab.title.trim().is_empty() {
+                format!("Session {}", tab.session_id)
+            } else {
+                tab.title.trim().to_string()
+            };
+            let marker = if tab.busy { spinner } else { " " };
+            let label = if budget >= 4 {
+                let title_width = budget - 3;
+                format!(" {}{} ", marker, truncate_to_width(&title, title_width))
+            } else {
+                let text = if tab.busy { spinner } else { title.as_str() };
+                truncate_to_width(text, budget)
+            };
+            let used_width = str_width(&label);
+            if used_width == 0 {
+                continue;
+            }
+            let style = if tab.active {
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Rgb(38, 74, 96))
+                    .add_modifier(Modifier::BOLD)
+            } else if tab.busy {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            spans.push(Span::styled(label, style));
+            used += used_width;
+        }
+        if end < tab_count && used < width {
+            spans.push(Span::styled("…", Style::default().fg(Color::DarkGray)));
+        }
+        if spans.is_empty() {
+            spans.push(Span::styled(
+                truncate_to_width(" Tabs ", width),
+                Style::default().fg(Color::Gray),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), row);
     }
 
     fn render_transcript(&mut self, frame: &mut Frame, area: Rect, snapshot: &UiSnapshot) {
@@ -885,19 +1069,30 @@ impl App {
         if inner.height >= 2 {
             let (hint, style) = if self.confirm_exit {
                 (
-                    "Exit microchat? Press Ctrl-C or Ctrl-D again to exit, Esc to cancel.",
+                    "Exit microchat? Press Ctrl-C or Ctrl-D again to exit, Esc to cancel."
+                        .to_string(),
                     Style::default()
                         .fg(Color::LightYellow)
                         .add_modifier(Modifier::BOLD),
                 )
+            } else if let Some(activity) = snapshot.activity.as_deref() {
+                (
+                    format!(" {} {} ", self.spinner(), activity),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )
             } else if let Some(notice) = &self.notice {
-                (notice.as_str(), Style::default().fg(Color::Yellow))
+                (notice.clone(), Style::default().fg(Color::Yellow))
             } else {
-                (INPUT_HINT, Style::default().fg(Color::DarkGray))
+                (
+                    INPUT_HINT.to_string(),
+                    Style::default().fg(Color::DarkGray),
+                )
             };
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    truncate_to_width(hint, inner.width as usize),
+                    truncate_to_width(&hint, inner.width as usize),
                     style,
                 ))),
                 Rect::new(inner.x, inner.y + 1, inner.width, 1),
@@ -1364,6 +1559,9 @@ fn transcript_style(kind: UiTranscriptKind) -> Style {
             .add_modifier(Modifier::BOLD),
         UiTranscriptKind::ChatPlugin => Style::default().fg(Color::LightGreen),
         UiTranscriptKind::Consent => Style::default().fg(Color::LightMagenta),
+        UiTranscriptKind::Stats => Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::ITALIC),
     }
 }
 
@@ -1552,6 +1750,8 @@ mod tests {
                 UiTranscriptKind::Info,
                 "Microchat ready. Type /help for commands.",
             )],
+            tabs: Vec::new(),
+            activity: None,
         };
         let mut app = App::new();
         app.completion = Some(CompletionMenu {
@@ -1651,6 +1851,8 @@ mod tests {
             ],
             key_picker_open: true,
             transcript: Vec::new(),
+            tabs: Vec::new(),
+            activity: None,
         }
     }
 
@@ -1727,5 +1929,242 @@ mod tests {
             .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &snapshot)
             .expect("secret submit");
         assert_eq!(action, UiAction::submit("secret"));
+    }
+
+    fn tab_snapshot() -> UiSnapshot {
+        UiSnapshot {
+            plugins_dir: "plugins".into(),
+            data_dir: "microchat-data".into(),
+            session_id: 7,
+            commands: Vec::new(),
+            files: Vec::new(),
+            invalid_files: Vec::new(),
+            active_without_file: Vec::new(),
+            logs: Vec::new(),
+            consent: None,
+            secret_prompt: None,
+            provider_keys: Vec::new(),
+            key_picker_open: false,
+            transcript: vec![
+                microchat_sdk::UiTranscriptEntry::new(UiTranscriptKind::ChatUser, "hello"),
+                microchat_sdk::UiTranscriptEntry::new(UiTranscriptKind::ChatPlugin, "hi there"),
+                microchat_sdk::UiTranscriptEntry::new(UiTranscriptKind::Stats, "demo · 12ms"),
+            ],
+            tabs: vec![
+                microchat_sdk::UiTabInfo {
+                    session_id: 7,
+                    title: "Session 1".into(),
+                    active: true,
+                    busy: false,
+                },
+                microchat_sdk::UiTabInfo {
+                    session_id: 8,
+                    title: "Session 2".into(),
+                    active: false,
+                    busy: true,
+                },
+            ],
+            activity: Some("Waiting for Demo".into()),
+        }
+    }
+
+    fn rendered_text(app: &mut App, snapshot: &UiSnapshot, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| app.render(frame, snapshot))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let area = buffer.area;
+        let mut out = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                if let Some(cell) = buffer.cell(Position::new(x, y)) {
+                    out.push_str(cell.symbol());
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn renders_tab_bar_busy_markers_and_activity_spinner() {
+        let snapshot = tab_snapshot();
+        let mut app = App::new();
+        let first = rendered_text(&mut app, &snapshot, 100, 24);
+        let rows: Vec<&str> = first.lines().collect();
+        assert!(rows[1].contains("Session 1"));
+        assert!(rows[1].contains("Session 2"));
+        assert!(SPINNER.iter().any(|spinner| rows[1].contains(spinner)));
+        assert!(first.contains("Waiting for Demo"));
+
+        let second = rendered_text(&mut app, &snapshot, 100, 24);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn ctrl_page_keys_cycle_tabs_and_respect_modals() {
+        let mut snapshot = tab_snapshot();
+        snapshot.tabs.push(microchat_sdk::UiTabInfo {
+            session_id: 9,
+            title: "Session 3".into(),
+            active: false,
+            busy: false,
+        });
+        let mut app = App::new();
+        app.sync_tab(&snapshot);
+        let down = KeyEvent::new(KeyCode::PageDown, KeyModifiers::CONTROL);
+        let up = KeyEvent::new(KeyCode::PageUp, KeyModifiers::CONTROL);
+
+        assert_eq!(
+            app.handle_key(down, &snapshot),
+            Some(UiAction::select_tab("8"))
+        );
+        assert_eq!(
+            app.handle_key(up, &snapshot),
+            Some(UiAction::select_tab("9"))
+        );
+
+        snapshot.tabs[0].active = false;
+        snapshot.tabs[1].active = true;
+        assert_eq!(
+            app.handle_key(down, &snapshot),
+            Some(UiAction::select_tab("9"))
+        );
+        assert_eq!(
+            app.handle_key(up, &snapshot),
+            Some(UiAction::select_tab("7"))
+        );
+
+        let plain = KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE);
+        assert_eq!(app.handle_key(plain, &snapshot), None);
+
+        snapshot.tabs.truncate(1);
+        assert_eq!(app.handle_key(down, &snapshot), None);
+
+        let mut modal = tab_snapshot();
+        modal.tabs.push(microchat_sdk::UiTabInfo {
+            session_id: 9,
+            title: "Session 3".into(),
+            active: false,
+            busy: false,
+        });
+        modal.consent = Some(UiConsentCard {
+            identity: "microchat.pending".into(),
+            version: "0.1.0".into(),
+            description: "pending".into(),
+            path: "plugins/pending.so".into(),
+            hash: "abc".into(),
+            provided: "chat.message".into(),
+            requested: "model.call".into(),
+        });
+        assert_eq!(app.handle_key(down, &modal), None);
+        modal.consent = None;
+        modal.secret_prompt = Some(UiSecretPrompt {
+            key: "demo".into(),
+            label: "API key".into(),
+        });
+        assert_eq!(app.handle_key(down, &modal), None);
+        modal.secret_prompt = None;
+        modal.key_picker_open = true;
+        assert_eq!(app.handle_key(down, &modal), None);
+    }
+
+    #[test]
+    fn preserves_input_completion_and_history_per_tab() {
+        let mut snapshot = tab_snapshot();
+        let mut app = App::new();
+        app.sync_tab(&snapshot);
+        app.input.set_text("draft one");
+        app.input.cursor = 3;
+        app.completion = Some(CompletionMenu {
+            token_start: 0,
+            token_end: 3,
+            candidates: vec![CompletionCandidate {
+                replacement: "draft".into(),
+                display: "draft".into(),
+                description: "draft".into(),
+                kind: CompletionKind::File,
+            }],
+            selected: 0,
+        });
+        app.notice = Some("notice one".into());
+        app.history = vec!["older".into()];
+        app.history_index = Some(0);
+        app.history_draft = "unfinished".into();
+
+        snapshot.session_id = 8;
+        snapshot.tabs[0].active = false;
+        snapshot.tabs[1].active = true;
+        app.sync_tab(&snapshot);
+        assert!(app.input.text().is_empty());
+        assert_eq!(app.input.cursor, 0);
+        assert!(app.completion.is_none());
+        assert!(app.notice.is_none());
+        assert!(app.history.is_empty());
+        assert!(app.history_index.is_none());
+        assert!(app.history_draft.is_empty());
+
+        app.input.set_text("draft two");
+        let action = app.submit(&snapshot).expect("submit");
+        assert_eq!(action, UiAction::submit("draft two"));
+        assert!(app.input.text().is_empty());
+        assert_eq!(app.history, vec!["draft two"]);
+
+        snapshot.session_id = 7;
+        snapshot.tabs[0].active = true;
+        snapshot.tabs[1].active = false;
+        app.sync_tab(&snapshot);
+        assert_eq!(app.input.text(), "draft one");
+        assert_eq!(app.input.cursor, 3);
+        assert!(app.completion.is_some());
+        assert_eq!(app.notice.as_deref(), Some("notice one"));
+        assert_eq!(app.history, vec!["older"]);
+        assert_eq!(app.history_index, Some(0));
+        assert_eq!(app.history_draft, "unfinished");
+
+        snapshot.session_id = 8;
+        snapshot.tabs[0].active = false;
+        snapshot.tabs[1].active = true;
+        app.sync_tab(&snapshot);
+        assert!(app.input.text().is_empty());
+        assert_eq!(app.history, vec!["draft two"]);
+    }
+
+    #[test]
+    fn stats_rendering_and_small_terminal_layout_do_not_panic() {
+        let mut snapshot = tab_snapshot();
+        snapshot.tabs[0].title = "A very long active session title that must truncate".into();
+        snapshot.tabs[1].title = "Another very long busy session title".into();
+        snapshot.activity = Some("Waiting for a very long plugin response label".into());
+        let mut app = App::new();
+        app.panels_visible = true;
+        for (width, height) in [
+            (120, 30),
+            (70, 18),
+            (40, 10),
+            (30, 8),
+            (12, 8),
+            (8, 8),
+            (4, 8),
+            (2, 8),
+            (1, 8),
+            (1, 1),
+        ] {
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                .expect("test terminal");
+            terminal
+                .draw(|frame| app.render(frame, &snapshot))
+                .unwrap();
+        }
+        assert_eq!(
+            transcript_style(UiTranscriptKind::Stats),
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC)
+        );
+        let rendered = rendered_text(&mut App::new(), &snapshot, 100, 24);
+        assert!(rendered.contains("demo · 12ms"));
     }
 }

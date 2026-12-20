@@ -391,6 +391,12 @@ fn run_interactive_cli(
     let mut outcome = CliOutcome::Finished;
 
     'main: loop {
+        let async_response = shell.pump_events();
+        if !async_response.messages.is_empty() {
+            editor.clear_block();
+            print_entries_interactive(&async_response.messages);
+            redraw_prompt(&mut editor, shell);
+        }
         loop {
             match fs_rx.try_recv() {
                 Ok(event) => handle_cli_fs_event(shell, &mut editor, event),
@@ -595,7 +601,7 @@ fn run_pipe_cli(
     drop(ui_tx);
 
     loop {
-        match ui_rx.recv() {
+        match ui_rx.recv_timeout(Duration::from_millis(40)) {
             Ok(UiEvent::Line(None)) => break,
             Ok(UiEvent::Fs(event)) => {
                 let before = card_key(shell);
@@ -619,7 +625,14 @@ fn run_pipe_cli(
                 print_new_consent_card(shell, before, after);
                 render_pipe_prompt(shell);
             }
-            Err(_) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let response = shell.pump_events();
+                if !response.messages.is_empty() {
+                    print_entries(&response.messages);
+                    render_pipe_prompt(shell);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     CliOutcome::Finished
@@ -667,6 +680,7 @@ fn run_tui_loop(manager: &Arc<Manager>, shell: &mut ShellSession, identity: &str
     let mut displayed = false;
 
     loop {
+        let _ = shell.pump_events();
         loop {
             match fs_rx.try_recv() {
                 Ok(event) => {
@@ -701,6 +715,11 @@ fn run_tui_loop(manager: &Arc<Manager>, shell: &mut ShellSession, identity: &str
                                 kind: TuiOutcomeKind::Quit,
                                 displayed,
                             };
+                        }
+                    }
+                    UiActionKind::SelectTab => {
+                        if let Ok(session_id) = action.text.trim().parse::<u64>() {
+                            shell.activate_tab(session_id);
                         }
                     }
                     UiActionKind::Quit => {

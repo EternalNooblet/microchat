@@ -40,6 +40,14 @@ pub struct LogEntry {
 }
 
 #[derive(Clone, Debug)]
+pub struct HostEvent {
+    pub plugin: String,
+    pub version: String,
+    pub kind: u32,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 pub struct InvokeError {
     pub status: i32,
     pub message: String,
@@ -95,6 +103,8 @@ struct HostContext {
     instance_state: Arc<Mutex<InstanceState>>,
     host_calls: Mutex<HostCallTable>,
     logs: Arc<Mutex<Vec<LogEntry>>>,
+    events: Arc<Mutex<Vec<HostEvent>>>,
+    version: String,
 }
 
 // The context is shared with validated host callbacks from the plugin. All
@@ -373,6 +383,35 @@ extern "C" fn host_free_buffer(ctx_ptr: *mut c_void, ptr: *mut u8, len: usize, c
     }));
 }
 
+extern "C" fn host_notify(
+    ctx_ptr: *mut c_void,
+    kind: u32,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(ctx) = ctx_from(ctx_ptr) else {
+            return STATUS_INVALID_ARGUMENT;
+        };
+        if len > MAX_INPUT_BYTES || (len > 0 && ptr.is_null()) {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let payload = if len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+        };
+        lock_unpoisoned(&ctx.events).push(HostEvent {
+            plugin: ctx.identity.clone(),
+            version: ctx.version.clone(),
+            kind,
+            payload,
+        });
+        STATUS_OK
+    }))
+    .unwrap_or(STATUS_PANIC)
+}
+
 fn dispatch_provider_request(
     broker: &Arc<dyn ProviderBroker>,
     payload: &[u8],
@@ -411,6 +450,7 @@ fn build_host_context(
     data_dir: PathBuf,
     instance_state: Arc<Mutex<InstanceState>>,
     logs: Arc<Mutex<Vec<LogEntry>>>,
+    events: Arc<Mutex<Vec<HostEvent>>>,
 ) -> Box<HostContext> {
     let mut boxed = Box::new(HostContext {
         magic: HOST_CONTEXT_MAGIC,
@@ -424,6 +464,7 @@ fn build_host_context(
             call_cancel: Some(host_call_cancel),
             is_cancelled: Some(host_is_cancelled),
             free_host_buffer: Some(host_free_buffer),
+            notify: Some(host_notify),
         },
         identity: info.identity.clone(),
         requested,
@@ -436,6 +477,8 @@ fn build_host_context(
             calls: HashMap::new(),
         }),
         logs,
+        events,
+        version: info.version.clone(),
     });
     let ptr = (&mut *boxed) as *mut HostContext as *mut c_void;
     boxed.api.ctx = ptr;
@@ -506,6 +549,7 @@ impl PluginInstance {
         provider_broker: Arc<dyn ProviderBroker>,
         data_dir: PathBuf,
         logs: Arc<Mutex<Vec<LogEntry>>>,
+        events: Arc<Mutex<Vec<HostEvent>>>,
     ) -> Result<Arc<Self>, String> {
         let image_path = materialize_image(images_dir, &info.hash, snapshot_bytes)?;
         let library = NativeLibrary::open(&image_path)?;
@@ -523,6 +567,7 @@ impl PluginInstance {
             data_dir,
             state.clone(),
             logs,
+            events,
         );
         let mut raw_instance: *mut c_void = std::ptr::null_mut();
         let status = (entry.create)(

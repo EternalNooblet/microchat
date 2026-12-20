@@ -51,11 +51,11 @@ export_plugin!(
 
 A plugin declares the capabilities it provides:
 
-- `CAP_CHAT_MESSAGE` (`chat.message`, method `METHOD_CHAT_SEND`) — receives chat input in `ctx.input` and returns a reply as bytes.
+- `CAP_CHAT_MESSAGE` (`chat.message`, methods `METHOD_CHAT_SEND`, `METHOD_CHAT_CONTROL`, `METHOD_CHAT_START`) — receives chat input in `ctx.input`. `METHOD_CHAT_SEND` returns a reply as bytes synchronously. `METHOD_CHAT_START` starts an asynchronous job quickly and reports progress/completion through the host notification callback (`Host::notify`) as `ChatJobEvent` JSON on `HOST_EVENT_CHAT_JOB`; plugins that do not implement it keep using `METHOD_CHAT_SEND` on a host worker thread.
 - `CAP_UI_SHELL` (`ui.shell`, method `METHOD_UI_TICK`) — renders a full-screen terminal UI driven by the host.
 - `CAP_LLM_PROVIDER` (`llm.provider`) — marks a pure provider plugin that is invoked by `microproviders` through the host-mediated provider broker (methods `METHOD_PROVIDER_INFO`, `METHOD_PROVIDER_BUILD_REQUEST`, and `METHOD_PROVIDER_PARSE_RESPONSE`). Provider plugins normally request no host permissions and are inert without an enabled `microproviders` plugin; they receive normalized JSON payloads defined in `microchat-api` and never receive raw API keys.
 
-UI plugins receive an encoded `UiSnapshot` on every tick and return an encoded `UiAction` (`Tick`, `Submit`, or `Quit`). Use `decode_ui_snapshot` / `encode_ui_action` from the SDK. The host still performs all commands, consent decisions, and plugin management, so UI plugins need no host permissions for those.
+UI plugins receive an encoded `UiSnapshot` on every tick and return an encoded `UiAction` (`Tick`, `Submit`, `SelectTab`, or `Quit`). Snapshots include per-tab transcripts, tabs/busy flags, the active tab's activity label, and transcript entries (including `Stats` lines). Use `decode_ui_snapshot` / `encode_ui_action` from the SDK. The host still performs all commands, consent decisions, and plugin management, so UI plugins need no host permissions for those.
 
 ## Permissions and host calls
 
@@ -77,7 +77,7 @@ The HTTP capability supports both `http://` and `https://`. The legacy forms `[m
 
 `microproviders` is the sole chat-facing provider plugin (`chat.message`). It requests `PERM_HTTP`, `PERM_SECRETS`, and `PERM_PROVIDERS`. Provider plugins provide `CAP_LLM_PROVIDER` and use the shared provider protocol in `microchat-api`: `info` returns a manifest (id, display name, secret key name, default model), `build_request` turns normalized messages/model/conversation id into an HTTP request with a `{{api_key}}` placeholder in header values or URL, and `parse_response` turns the structured HTTP result into normalized content or an error. The common layer substitutes the stored secret, sets a `microchat/<version> (provider <id>)` User-Agent, performs retries/transport, and keeps per-session conversation history and stable session IDs. The host broker exposes `[list]` and `[call, identity, method, payload]` through `HOST_CAP_PROVIDER` only to plugins declaring `PERM_PROVIDERS`, and only reaches active plugins declaring `CAP_LLM_PROVIDER`.
 
-Provider API keys are entered with `/key <name>` (hidden input in the TUI/interactive CLI) into `<data-dir>/secrets`; `/keys` opens a selectable list of provider keys with set/missing status (values are never shown). `/providers`, `/provider <id>`, and `/model <id>` send control payloads to chat plugins via `METHOD_CHAT_CONTROL`, which `microproviders` handles.
+Provider API keys are entered with `/key <name>` (hidden input in the TUI/interactive CLI) into `<data-dir>/secrets`; `/keys` opens a selectable list of provider keys with set/missing status (values are never shown). `/providers`, `/provider <id>`, `session` inheritance (`new <source session id>`), and `/model <id>` send control payloads to chat plugins via `METHOD_CHAT_CONTROL`, which `microproviders` handles per session. `microproviders` parses provider usage/finish metadata, starts concurrent provider requests for asynchronous `METHOD_CHAT_START` jobs, reports real request stages, and returns compact request stats (`ChatRequestStats`) with each completed reply.
 
 ## Loading and consent
 

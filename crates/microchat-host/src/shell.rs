@@ -4,9 +4,10 @@
 //! [`UiAction`] requests.
 
 use microchat_api::{
-    format_bits, UiActivePluginInfo, UiCommandInfo, UiConsentCard, UiDecision, UiFileInfo,
-    UiInvalidFileInfo, UiLogInfo, UiProviderKeyInfo, UiSecretPrompt, UiSnapshot,
-    UiTranscriptEntry, UiTranscriptKind, CAP_CHAT_MESSAGE, CAP_UI_SHELL, METHOD_CHAT_CONTROL,
+    decode_provider, format_bits, ChatJobEvent, ChatRequestStats, UiActivePluginInfo,
+    UiCommandInfo, UiConsentCard, UiDecision, UiFileInfo, UiInvalidFileInfo, UiLogInfo,
+    UiProviderKeyInfo, UiSecretPrompt, UiSnapshot, UiTabInfo, UiTranscriptEntry,
+    UiTranscriptKind, CAP_CHAT_MESSAGE, CAP_UI_SHELL, HOST_EVENT_CHAT_JOB, METHOD_CHAT_CONTROL,
     STATUS_UNSUPPORTED,
 };
 use std::collections::{BTreeSet, HashSet, VecDeque};
@@ -96,6 +97,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "show host logs",
     },
     CommandSpec {
+        name: "/new",
+        args: "",
+        description: "start a new session tab",
+    },
+    CommandSpec {
         name: "/quit",
         args: "",
         description: "exit",
@@ -140,11 +146,13 @@ fn key_catalog(manager: &Manager) -> Vec<UiProviderKeyInfo> {
     entries
 }
 
-fn provider_control_lines(manager: &Manager, payload: &str) -> Vec<String> {
-    let results = manager.route_capability(
+fn provider_control_lines(manager: &Manager, session_id: u64, payload: &str) -> Vec<String> {
+    let results = manager.route_capability_with_context(
         CAP_CHAT_MESSAGE,
         METHOD_CHAT_CONTROL,
         payload.as_bytes(),
+        session_id,
+        0,
     );
     let mut lines = Vec::new();
     for result in results {
@@ -737,40 +745,62 @@ pub struct SecretPrompt {
     pub label: String,
 }
 
+#[derive(Clone, Debug)]
+struct ActivePrompt {
+    message_id: u64,
+    awaiting: usize,
+}
+
+struct ShellTab {
+    session_id: u64,
+    title: String,
+    transcript: Vec<UiTranscriptEntry>,
+    queued: VecDeque<String>,
+    active: Option<ActivePrompt>,
+    activity: Option<String>,
+}
+
 pub struct ShellSession {
     manager: Arc<Manager>,
-    session_id: u64,
+    tabs: Vec<ShellTab>,
+    active_tab: usize,
+    next_tab_number: u64,
     consent_queue: VecDeque<PluginFileView>,
     prompted: HashSet<String>,
     current_consent: Option<PluginFileView>,
     secret_prompt: Option<SecretPrompt>,
     provider_keys: Vec<UiProviderKeyInfo>,
     key_picker_open: bool,
-    transcript: Vec<UiTranscriptEntry>,
 }
 
 impl ShellSession {
     pub fn new(manager: Arc<Manager>) -> Self {
-        let session_id = manager.create_session("cli chat");
+        let session_id = manager.create_session("Session 1");
         let provider_keys = key_catalog(&manager);
+        let mut transcript = Vec::new();
+        for line in startup_lines(&manager) {
+            let kind = classify_text(&line);
+            transcript.push(UiTranscriptEntry::new(kind, line));
+        }
         let mut shell = Self {
             manager,
-            session_id,
+            tabs: vec![ShellTab {
+                session_id,
+                title: "Session 1".to_string(),
+                transcript,
+                queued: VecDeque::new(),
+                active: None,
+                activity: None,
+            }],
+            active_tab: 0,
+            next_tab_number: 2,
             consent_queue: VecDeque::new(),
             prompted: HashSet::new(),
             current_consent: None,
             secret_prompt: None,
             provider_keys,
             key_picker_open: false,
-            transcript: Vec::new(),
         };
-        let startup = startup_lines(&shell.manager);
-        for line in startup {
-            let kind = classify_text(&line);
-            shell
-                .transcript
-                .push(UiTranscriptEntry::new(kind, line));
-        }
         for file in shell.manager.pending_consent() {
             enqueue_consent(file, &mut shell.consent_queue, &mut shell.prompted);
         }
@@ -812,8 +842,38 @@ impl ShellSession {
         self.provider_keys = key_catalog(&self.manager);
     }
 
+    fn active_session_id(&self) -> u64 {
+        self.tabs
+            .get(self.active_tab)
+            .map(|tab| tab.session_id)
+            .unwrap_or(0)
+    }
+
     pub fn transcript(&self) -> &[UiTranscriptEntry] {
-        &self.transcript
+        self.tabs
+            .get(self.active_tab)
+            .map(|tab| tab.transcript.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn is_active_busy(&self) -> bool {
+        self.tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.active.as_ref())
+            .is_some()
+    }
+
+    pub fn activate_tab(&mut self, session_id: u64) -> bool {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.session_id == session_id)
+        {
+            self.active_tab = index;
+            true
+        } else {
+            false
+        }
     }
 
     fn record_lines(&mut self, lines: Vec<String>) -> Vec<UiTranscriptEntry> {
@@ -824,13 +884,162 @@ impl ShellSession {
                 UiTranscriptEntry::new(kind, line)
             })
             .collect();
-        self.transcript.extend(entries.iter().cloned());
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.transcript.extend(entries.iter().cloned());
+        }
         entries
     }
 
-    fn record_entries(&mut self, entries: Vec<UiTranscriptEntry>) -> Vec<UiTranscriptEntry> {
-        self.transcript.extend(entries.iter().cloned());
-        entries
+    fn append_entry(&mut self, tab_index: usize, entry: UiTranscriptEntry) -> UiTranscriptEntry {
+        if let Some(tab) = self.tabs.get_mut(tab_index) {
+            tab.transcript.push(entry.clone());
+        }
+        entry
+    }
+
+    fn pump_tab_queue(&mut self, tab_index: usize) -> Vec<UiTranscriptEntry> {
+        let mut immediate = Vec::new();
+        loop {
+            let Some(tab) = self.tabs.get(tab_index) else {
+                return immediate;
+            };
+            if tab.active.is_some() {
+                return immediate;
+            }
+            let Some(content) = self
+                .tabs
+                .get_mut(tab_index)
+                .and_then(|tab| tab.queued.pop_front())
+            else {
+                if let Some(tab) = self.tabs.get_mut(tab_index) {
+                    tab.activity = None;
+                }
+                return immediate;
+            };
+            let session_id = self.tabs[tab_index].session_id;
+            match self.manager.start_session_message(session_id, &content) {
+                Ok((_message_id, 0)) => {
+                    immediate.push(self.append_entry(
+                        tab_index,
+                        UiTranscriptEntry::new(
+                            UiTranscriptKind::Error,
+                            "No chat plugin is enabled. Type /help for commands.",
+                        ),
+                    ));
+                }
+                Ok((message_id, awaiting)) => {
+                    if let Some(tab) = self.tabs.get_mut(tab_index) {
+                        tab.active = Some(ActivePrompt {
+                            message_id,
+                            awaiting,
+                        });
+                        tab.activity = Some("Starting request…".to_string());
+                    }
+                    return immediate;
+                }
+                Err(error) => {
+                    immediate.push(self.append_entry(
+                        tab_index,
+                        UiTranscriptEntry::new(
+                            UiTranscriptKind::Error,
+                            format!("chat failed: {error}"),
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Applies asynchronous chat job events posted by plugins/workers.
+    pub fn pump_events(&mut self) -> ShellResponse {
+        let events = self.manager.drain_host_events();
+        let mut emitted = Vec::new();
+        for event in events {
+            if event.kind != HOST_EVENT_CHAT_JOB {
+                continue;
+            }
+            let Ok(job) = decode_provider::<ChatJobEvent>(&event.payload) else {
+                continue;
+            };
+            let Some(tab_index) = self.tabs.iter().position(|tab| {
+                tab.session_id == job.session_id
+                    && tab
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.message_id == job.message_id)
+            }) else {
+                continue;
+            };
+            if !job.done {
+                if !job.stage.is_empty() {
+                    if let Some(tab) = self.tabs.get_mut(tab_index) {
+                        tab.activity = Some(job.stage);
+                    }
+                }
+                continue;
+            }
+            if job.ok {
+                let entry = UiTranscriptEntry::new(
+                    UiTranscriptKind::ChatPlugin,
+                    format!("{} {}: {}", event.plugin, event.version, job.reply),
+                );
+                emitted.push(self.append_entry(tab_index, entry));
+                if let Some(stats) = job.stats.as_ref() {
+                    let entry = UiTranscriptEntry::new(
+                        UiTranscriptKind::Stats,
+                        format_chat_stats(stats),
+                    );
+                    emitted.push(self.append_entry(tab_index, entry));
+                }
+                self.manager
+                    .append_assistant_message(job.session_id, &job.reply);
+            } else {
+                let entry = UiTranscriptEntry::new(
+                    UiTranscriptKind::Error,
+                    format!("{} {}: error: {}", event.plugin, event.version, job.error),
+                );
+                emitted.push(self.append_entry(tab_index, entry));
+            }
+            let mut finished = false;
+            if let Some(tab) = self.tabs.get_mut(tab_index) {
+                if let Some(active) = tab.active.as_mut() {
+                    active.awaiting = active.awaiting.saturating_sub(1);
+                    if active.awaiting == 0 {
+                        finished = true;
+                    }
+                }
+                if finished {
+                    tab.active = None;
+                    tab.activity = None;
+                }
+            }
+            if finished {
+                let _ = self.pump_tab_queue(tab_index);
+            }
+        }
+        ShellResponse::new(emitted, false)
+    }
+
+    fn new_tab(&mut self) -> Vec<String> {
+        let source_session = self.active_session_id();
+        let title = format!("Session {}", self.next_tab_number);
+        self.next_tab_number += 1;
+        let session_id = self.manager.create_session(title.clone());
+        let _ = provider_control_lines(
+            &self.manager,
+            session_id,
+            &format!("new {source_session}"),
+        );
+        self.tabs.push(ShellTab {
+            session_id,
+            title: title.clone(),
+            transcript: Vec::new(),
+            queued: VecDeque::new(),
+            active: None,
+            activity: None,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        vec![format!("Started new session: {title}.")]
     }
 
     fn activate_next_card(&mut self) -> bool {
@@ -902,46 +1111,24 @@ impl ShellSession {
 
         if !trimmed.starts_with('/') {
             let echo = format!("> {trimmed}");
-            self.transcript
-                .push(UiTranscriptEntry::new(UiTranscriptKind::ChatUser, echo));
-            let mut entries = Vec::new();
-            match self.manager.send_session_message(self.session_id, trimmed) {
-                Ok(results) if results.is_empty() => {
-                    entries.push(UiTranscriptEntry::new(
-                        UiTranscriptKind::Error,
-                        "No chat plugin is enabled. Type /help for commands.",
-                    ));
-                }
-                Ok(results) => {
-                    for result in results {
-                        match result.result {
-                            Ok(bytes) => entries.push(UiTranscriptEntry::new(
-                                UiTranscriptKind::ChatPlugin,
-                                format!(
-                                    "{} {}: {}",
-                                    result.plugin,
-                                    result.version,
-                                    String::from_utf8_lossy(&bytes)
-                                ),
-                            )),
-                            Err(error) => entries.push(UiTranscriptEntry::new(
-                                UiTranscriptKind::Error,
-                                format!("{} {}: error: {error}", result.plugin, result.version),
-                            )),
-                        }
-                    }
-                }
-                Err(error) => entries.push(UiTranscriptEntry::new(
-                    UiTranscriptKind::Error,
-                    format!("chat failed: {error}"),
-                )),
+            let tab_index = self.active_tab;
+            self.append_entry(
+                tab_index,
+                UiTranscriptEntry::new(UiTranscriptKind::ChatUser, echo),
+            );
+            if let Some(tab) = self.tabs.get_mut(tab_index) {
+                tab.queued.push_back(trimmed.to_string());
             }
-            return ShellResponse::new(self.record_entries(entries), false);
+            let messages = self.pump_tab_queue(tab_index);
+            return ShellResponse::new(messages, false);
         }
 
         let echo = format!("> {trimmed}");
-        self.transcript
-            .push(UiTranscriptEntry::new(UiTranscriptKind::Command, echo));
+        let tab_index = self.active_tab;
+        self.append_entry(
+            tab_index,
+            UiTranscriptEntry::new(UiTranscriptKind::Command, echo),
+        );
         let (exit, lines) = self.execute_command(trimmed);
         self.refresh_provider_keys();
         let messages = self.record_lines(lines);
@@ -1024,19 +1211,36 @@ impl ShellSession {
                 },
                 None => (false, vec!["Usage: /delete <plugin name>".to_string()]),
             },
-            "/providers" => (false, provider_control_lines(&self.manager, "providers")),
+            "/providers" => {
+                let session_id = self.active_session_id();
+                (false, provider_control_lines(&self.manager, session_id, "providers"))
+            }
             "/provider" => match argument {
-                Some(id) => (
-                    false,
-                    provider_control_lines(&self.manager, &format!("provider {id}")),
-                ),
+                Some(id) => {
+                    let session_id = self.active_session_id();
+                    (
+                        false,
+                        provider_control_lines(
+                            &self.manager,
+                            session_id,
+                            &format!("provider {id}"),
+                        ),
+                    )
+                }
                 None => (false, vec!["Usage: /provider <provider id>".to_string()]),
             },
             "/model" => match argument {
-                Some(id) => (
-                    false,
-                    provider_control_lines(&self.manager, &format!("model {id}")),
-                ),
+                Some(id) => {
+                    let session_id = self.active_session_id();
+                    (
+                        false,
+                        provider_control_lines(
+                            &self.manager,
+                            session_id,
+                            &format!("model {id}"),
+                        ),
+                    )
+                }
                 None => (false, vec!["Usage: /model <model id>".to_string()]),
             },
             "/key" => match argument {
@@ -1100,6 +1304,7 @@ impl ShellSession {
                 }
             }
             "/logs" => (false, logs_lines(&self.manager)),
+            "/new" => (false, self.new_tab()),
             "/quit" | "/exit" => (true, Vec::new()),
             _ => (
                 false,
@@ -1144,8 +1349,25 @@ impl ShellSession {
             })
             .collect();
 
-        let transcript_start = self.transcript.len().saturating_sub(2000);
-        let transcript = self.transcript[transcript_start..].to_vec();
+        let active_tab = self.tabs.get(self.active_tab);
+        let transcript_start = active_tab
+            .map(|tab| tab.transcript.len().saturating_sub(2000))
+            .unwrap_or(0);
+        let transcript = active_tab
+            .map(|tab| tab.transcript[transcript_start..].to_vec())
+            .unwrap_or_default();
+        let tabs: Vec<UiTabInfo> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| UiTabInfo {
+                session_id: tab.session_id,
+                title: tab.title.clone(),
+                active: index == self.active_tab,
+                busy: tab.active.is_some(),
+            })
+            .collect();
+        let activity = active_tab.and_then(|tab| tab.activity.clone());
 
         let consent = self.current_consent.as_ref().map(|card| UiConsentCard {
             identity: card.identity.clone(),
@@ -1160,7 +1382,7 @@ impl ShellSession {
         UiSnapshot {
             plugins_dir: self.manager.plugins_dir().to_string_lossy().into_owned(),
             data_dir: self.manager.data_dir().to_string_lossy().into_owned(),
-            session_id: self.session_id,
+            session_id: self.active_session_id(),
             commands: COMMANDS
                 .iter()
                 .map(|spec| UiCommandInfo {
@@ -1206,8 +1428,66 @@ impl ShellSession {
             provider_keys: self.provider_keys.clone(),
             key_picker_open: self.key_picker_open(),
             transcript,
+            tabs,
+            activity,
         }
     }
+}
+
+fn one_line(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn format_duration(ms: u64) -> String {
+    if ms >= 1000 {
+        format!("{:.2}s", ms as f64 / 1000.0)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+fn format_chat_stats(stats: &ChatRequestStats) -> String {
+    let provider = if stats.provider_id.is_empty() {
+        one_line(&stats.provider_name)
+    } else {
+        one_line(&stats.provider_id)
+    };
+    let model = if stats.model.is_empty() {
+        one_line(&stats.requested_model)
+    } else {
+        one_line(&stats.model)
+    };
+    let mut parts = Vec::new();
+    if !provider.is_empty() {
+        parts.push(provider);
+    }
+    if !model.is_empty() {
+        parts.push(model);
+    }
+    parts.push(format_duration(stats.duration_ms));
+    parts.push(format!(
+        "{} in / {} out / {} tok",
+        stats.prompt_tokens, stats.completion_tokens, stats.total_tokens
+    ));
+    if stats.cached_tokens > 0 {
+        parts.push(format!("{} cached", stats.cached_tokens));
+    }
+    if stats.tokens_per_second > 0.0 {
+        parts.push(format!("{:.1} tok/s", stats.tokens_per_second));
+    }
+    let finish = one_line(&stats.finish_reason);
+    if !finish.is_empty() {
+        parts.push(finish);
+    }
+    if stats.attempts > 1 {
+        parts.push(format!("{} attempts", stats.attempts));
+    }
+    format!("  ↳ {}", parts.join(" · "))
 }
 
 #[cfg(test)]
@@ -1376,5 +1656,63 @@ mod tests {
         let response = shell.submit_line("/providers");
         assert!(response.messages[0].text.contains("No chat plugin handled"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn new_command_creates_switches_and_preserves_tabs() {
+        let (manager, root) = test_manager("tabs");
+        let mut shell = ShellSession::new(manager.clone());
+        let first = shell.ui_snapshot();
+        assert_eq!(first.tabs.len(), 1);
+        assert_eq!(first.tabs[0].title, "Session 1");
+        shell.submit_line("hello one");
+
+        let response = shell.submit_line("/new");
+        assert!(response.messages[0].text.contains("Session 2"));
+        let snapshot = shell.ui_snapshot();
+        assert_eq!(snapshot.tabs.len(), 2);
+        assert!(snapshot.tabs[1].active);
+        assert!(!snapshot.tabs[0].active);
+        assert!(snapshot.transcript.iter().any(|entry| entry.text.contains("Session 2")));
+        assert_ne!(snapshot.session_id, first.session_id);
+
+        let second_id = snapshot.session_id;
+        assert!(shell.activate_tab(first.session_id));
+        let back = shell.ui_snapshot();
+        assert!(back.tabs[0].active);
+        assert!(back.transcript.iter().any(|entry| entry.text == "> hello one"));
+        assert!(shell.activate_tab(second_id));
+        assert_eq!(shell.ui_snapshot().session_id, second_id);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stats_line_formats_available_fields_compactly() {
+        let stats = ChatRequestStats {
+            provider_id: "opencode-go".into(),
+            provider_name: "OpenCode Go".into(),
+            requested_model: "deepseek-v4.1-flash".into(),
+            model: "deepseek-v4.1-flash".into(),
+            duration_ms: 1250,
+            attempts: 2,
+            http_status: 200,
+            prompt_tokens: 10,
+            completion_tokens: 4,
+            total_tokens: 14,
+            cached_tokens: 3,
+            reasoning_tokens: 0,
+            tokens_per_second: 3.2,
+            finish_reason: "stop".into(),
+            response_id: "resp_1".into(),
+        };
+        let line = format_chat_stats(&stats);
+        assert!(line.contains("opencode-go"));
+        assert!(line.contains("deepseek-v4.1-flash"));
+        assert!(line.contains("1.25s"));
+        assert!(line.contains("10 in / 4 out / 14 tok"));
+        assert!(line.contains("3 cached"));
+        assert!(line.contains("3.2 tok/s"));
+        assert!(line.contains("stop"));
+        assert!(line.contains("2 attempts"));
     }
 }

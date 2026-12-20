@@ -7,13 +7,14 @@
 
 use std::fmt;
 
-pub const UI_PROTOCOL_VERSION: u32 = 3;
+pub const UI_PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiActionKind {
     Tick = 0,
     Submit = 1,
     Quit = 2,
+    SelectTab = 3,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +44,21 @@ impl UiAction {
             text: String::new(),
         }
     }
+
+    pub fn select_tab(session_id: impl Into<String>) -> Self {
+        Self {
+            kind: UiActionKind::SelectTab,
+            text: session_id.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiTabInfo {
+    pub session_id: u64,
+    pub title: String,
+    pub active: bool,
+    pub busy: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +129,7 @@ pub enum UiTranscriptKind {
     ChatUser = 3,
     ChatPlugin = 4,
     Consent = 5,
+    Stats = 6,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,6 +176,8 @@ pub struct UiSnapshot {
     pub provider_keys: Vec<UiProviderKeyInfo>,
     pub key_picker_open: bool,
     pub transcript: Vec<UiTranscriptEntry>,
+    pub tabs: Vec<UiTabInfo>,
+    pub activity: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,6 +335,7 @@ pub fn decode_ui_action(bytes: &[u8]) -> Result<UiAction, UiDecodeError> {
         0 => UiActionKind::Tick,
         1 => UiActionKind::Submit,
         2 => UiActionKind::Quit,
+        3 => UiActionKind::SelectTab,
         _ => return Err(UiDecodeError),
     };
     let text = dec.str()?;
@@ -409,6 +429,15 @@ pub fn encode_ui_snapshot(snapshot: &UiSnapshot) -> Vec<u8> {
         enc.u8(entry.kind as u8);
         enc.str(&entry.text);
     }
+
+    enc.count(snapshot.tabs.len());
+    for tab in &snapshot.tabs {
+        enc.u64(tab.session_id);
+        enc.str(&tab.title);
+        enc.bool(tab.active);
+        enc.bool(tab.busy);
+    }
+    enc.opt_str(snapshot.activity.as_deref());
 
     enc.bytes
 }
@@ -537,6 +566,7 @@ pub fn decode_ui_snapshot(bytes: &[u8]) -> Result<UiSnapshot, UiDecodeError> {
             3 => UiTranscriptKind::ChatUser,
             4 => UiTranscriptKind::ChatPlugin,
             5 => UiTranscriptKind::Consent,
+            6 => UiTranscriptKind::Stats,
             _ => return Err(UiDecodeError),
         };
         transcript.push(UiTranscriptEntry {
@@ -544,6 +574,18 @@ pub fn decode_ui_snapshot(bytes: &[u8]) -> Result<UiSnapshot, UiDecodeError> {
             text: dec.str()?,
         });
     }
+
+    let tab_count = dec.count()?;
+    let mut tabs = Vec::with_capacity(tab_count);
+    for _ in 0..tab_count {
+        tabs.push(UiTabInfo {
+            session_id: dec.u64()?,
+            title: dec.str()?,
+            active: dec.bool()?,
+            busy: dec.bool()?,
+        });
+    }
+    let activity = dec.opt_str()?;
 
     dec.finish()?;
     Ok(UiSnapshot {
@@ -560,6 +602,8 @@ pub fn decode_ui_snapshot(bytes: &[u8]) -> Result<UiSnapshot, UiDecodeError> {
         provider_keys,
         key_picker_open,
         transcript,
+        tabs,
+        activity,
     })
 }
 
@@ -627,7 +671,23 @@ mod tests {
             transcript: vec![
                 UiTranscriptEntry::new(UiTranscriptKind::Info, "hello"),
                 UiTranscriptEntry::new(UiTranscriptKind::ChatPlugin, "echo: hi"),
+                UiTranscriptEntry::new(UiTranscriptKind::Stats, "echo · 1ms"),
             ],
+            tabs: vec![
+                UiTabInfo {
+                    session_id: 7,
+                    title: "Session 1".into(),
+                    active: true,
+                    busy: false,
+                },
+                UiTabInfo {
+                    session_id: 8,
+                    title: "Session 2".into(),
+                    active: false,
+                    busy: true,
+                },
+            ],
+            activity: Some("Waiting for Demo".into()),
         }
     }
 
@@ -637,6 +697,7 @@ mod tests {
             UiAction::tick(),
             UiAction::submit("hello"),
             UiAction::quit(),
+            UiAction::select_tab("42"),
         ] {
             assert_eq!(decode_ui_action(&encode_ui_action(&action)).unwrap(), action);
         }

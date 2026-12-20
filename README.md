@@ -77,7 +77,8 @@ Approve `microchat.microproviders` and any provider plugins you want. Individual
 - `/key <name>` then enter your API key with hidden input. Completion offers provider key names, and provider ids resolve to their key name (for example `/key opencode-go`).
 - `/keys` opens a selectable list of provider keys that can be set or changed, with `set`/`missing` status; choosing one starts `/key <name>`.
 - `/providers` lists active providers and whether their key is set.
-- `/provider <id>` selects a provider; `/model <id>` overrides its default model. Defaults are `opencode-go` → `deepseek-v4.1-flash` and `commandcode-goat` → `deepseek/deepseek-v4.1-flash`.
+- `/provider <id>` selects a provider for the current session tab; `/model <id>` overrides its default model. Defaults are `opencode-go` → `deepseek-v4.1-flash` and `commandcode-goat` → `deepseek/deepseek-v4.1-flash`.
+- `/new` starts a new session tab inheriting the current tab's provider and model; `Ctrl+PageUp` / `Ctrl+PageDown` cycle tabs. Prompts in different tabs run concurrently in the background, with a progress indicator while the provider is working and a stats line under each reply.
 
 Without `microproviders` enabled, provider plugins remain inert. Disabling or deleting a provider plugin removes it from the provider list immediately.
 

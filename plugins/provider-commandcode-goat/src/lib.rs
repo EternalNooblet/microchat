@@ -113,6 +113,36 @@ fn error_message(value: &Value, status: u16, raw_body: &str) -> String {
     format!("CommandCode GOAT HTTP {status}: {detail}")
 }
 
+fn parse_usage(parsed: &Value) -> ProviderUsage {
+    let usage = parsed.get("usage");
+    let field = |value: Option<&Value>, key: &str| {
+        value
+            .and_then(|v| v.get(key))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let detail = |key: &str| usage.and_then(|u| u.get(key));
+    let prompt_tokens = field(usage, "prompt_tokens");
+    let completion_tokens = field(usage, "completion_tokens");
+    let total_tokens = field(usage, "total_tokens");
+    let cached_tokens = detail("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| field(usage, "prompt_cache_hit_tokens"));
+    let reasoning_tokens = detail("completion_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    ProviderUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        cached_tokens,
+        reasoning_tokens,
+    }
+    .normalized()
+}
+
 fn parse_response(response: &ProviderHttpResponse) -> ProviderChatResponse {
     let parsed: Value = match serde_json::from_str(&response.body) {
         Ok(value) => value,
@@ -122,6 +152,9 @@ fn parse_response(response: &ProviderHttpResponse) -> ProviderChatResponse {
                 content: String::new(),
                 error: error_message(&Value::Null, response.status, &response.body),
                 model: String::new(),
+                finish_reason: String::new(),
+                response_id: String::new(),
+                usage: ProviderUsage::default(),
             }
         }
     };
@@ -131,6 +164,9 @@ fn parse_response(response: &ProviderHttpResponse) -> ProviderChatResponse {
             content: String::new(),
             error: error_message(&parsed, response.status, &response.body),
             model: String::new(),
+            finish_reason: String::new(),
+            response_id: String::new(),
+            usage: ProviderUsage::default(),
         };
     }
     if parsed.get("error").is_some_and(|error| !error.is_null()) {
@@ -139,6 +175,9 @@ fn parse_response(response: &ProviderHttpResponse) -> ProviderChatResponse {
             content: String::new(),
             error: error_message(&parsed, response.status, &response.body),
             model: String::new(),
+            finish_reason: String::new(),
+            response_id: String::new(),
+            usage: ProviderUsage::default(),
         };
     }
     let message = parsed
@@ -164,6 +203,9 @@ fn parse_response(response: &ProviderHttpResponse) -> ProviderChatResponse {
             content: String::new(),
             error: "CommandCode GOAT returned an empty reply".into(),
             model: String::new(),
+            finish_reason: String::new(),
+            response_id: String::new(),
+            usage: ProviderUsage::default(),
         };
     }
     ProviderChatResponse {
@@ -175,6 +217,17 @@ fn parse_response(response: &ProviderHttpResponse) -> ProviderChatResponse {
             .and_then(Value::as_str)
             .unwrap_or(DEFAULT_MODEL)
             .to_string(),
+        finish_reason: parsed
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        response_id: parsed
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        usage: parse_usage(&parsed),
     }
 }
 
@@ -282,13 +335,54 @@ mod tests {
         let success = parse_response(&ProviderHttpResponse {
             status: 200,
             body: json!({
+                "id": "chatcmpl-abc",
                 "model": "deepseek/deepseek-v4.1-flash",
-                "choices": [{"message": {"role": "assistant", "content": "hi there"}}]
+                "choices": [{
+                    "message": {"role": "assistant", "content": "hi there"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {
+                    "prompt_tokens": 80,
+                    "completion_tokens": 20,
+                    "total_tokens": 100,
+                    "prompt_tokens_details": {"cached_tokens": 16},
+                    "completion_tokens_details": {"reasoning_tokens": 4}
+                }
             })
             .to_string(),
         });
         assert!(success.ok);
         assert_eq!(success.content, "hi there");
+        assert_eq!(success.finish_reason, "stop");
+        assert_eq!(success.response_id, "chatcmpl-abc");
+        assert_eq!(success.usage.prompt_tokens, 80);
+        assert_eq!(success.usage.completion_tokens, 20);
+        assert_eq!(success.usage.total_tokens, 100);
+        assert_eq!(success.usage.cached_tokens, 16);
+        assert_eq!(success.usage.reasoning_tokens, 4);
+
+        let normalized = parse_response(&ProviderHttpResponse {
+            status: 200,
+            body: json!({
+                "id": "chatcmpl-def",
+                "choices": [{
+                    "message": {"role": "assistant", "content": "hi again"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {
+                    "prompt_tokens": 60,
+                    "completion_tokens": 15,
+                    "prompt_cache_hit_tokens": 8
+                }
+            })
+            .to_string(),
+        });
+        assert!(normalized.ok);
+        assert_eq!(normalized.finish_reason, "stop");
+        assert_eq!(normalized.response_id, "chatcmpl-def");
+        assert_eq!(normalized.usage.total_tokens, 75);
+        assert_eq!(normalized.usage.cached_tokens, 8);
+        assert_eq!(normalized.usage.clone().normalized().total_tokens, 75);
 
         let upgrade = parse_response(&ProviderHttpResponse {
             status: 403,
@@ -304,6 +398,9 @@ mod tests {
         assert!(!upgrade.ok);
         assert!(upgrade.error.contains("Provider API requires a paid plan."));
         assert!(upgrade.error.contains("upgrade_required"));
+        assert_eq!(upgrade.finish_reason, "");
+        assert_eq!(upgrade.response_id, "");
+        assert_eq!(upgrade.usage, ProviderUsage::default());
 
         let session = parse_response(&ProviderHttpResponse {
             status: 400,
@@ -318,5 +415,17 @@ mod tests {
         });
         assert!(!session.ok);
         assert!(session.error.contains("no session id"));
+        assert_eq!(session.finish_reason, "");
+        assert_eq!(session.response_id, "");
+        assert_eq!(session.usage, ProviderUsage::default());
+
+        let empty = parse_response(&ProviderHttpResponse {
+            status: 200,
+            body: json!({"choices": [{"message": {"content": ""}}]}).to_string(),
+        });
+        assert!(!empty.ok);
+        assert_eq!(empty.finish_reason, "");
+        assert_eq!(empty.response_id, "");
+        assert_eq!(empty.usage, ProviderUsage::default());
     }
 }
