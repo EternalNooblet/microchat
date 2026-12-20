@@ -590,7 +590,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "microchat-api"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "microchat-host"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "crossterm",
  "microchat-api",
@@ -608,28 +608,28 @@ dependencies = [
 
 [[package]]
 name = "microchat-plugin-assistant-chat"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "microchat-sdk",
 ]
 
 [[package]]
 name = "microchat-plugin-echo-chat"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "microchat-sdk",
 ]
 
 [[package]]
 name = "microchat-plugin-microproviders"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "microchat-sdk",
 ]
 
 [[package]]
 name = "microchat-plugin-microtui"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "crossterm",
  "microchat-sdk",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "microchat-plugin-provider-commandcode-goat"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "microchat-sdk",
  "serde_json",
@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "microchat-plugin-provider-opencode-go"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "microchat-sdk",
  "serde_json",
@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "microchat-sdk"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "microchat-api",
 ]
