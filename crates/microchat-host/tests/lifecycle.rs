@@ -932,7 +932,7 @@ fn disabling_plugin_cancels_pending_async_host_call() {
         Manager::new(env.config().with_runtime(runtime.clone())).expect("manager"),
     );
     manager.scan().unwrap();
-    let hash = hash_for(&manager, "microchat.assistant-chat", "0.1.0");
+    let hash = hash_for(&manager, "microchat.assistant-chat", env!("CARGO_PKG_VERSION"));
     manager.accept_hash(&hash).unwrap();
 
     let call_manager = manager.clone();

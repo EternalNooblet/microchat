@@ -132,7 +132,7 @@ impl Drop for MicroTui {
 export_plugin!(
     plugin: MicroTui,
     name: "microchat.microtui",
-    version: "0.1.0",
+    version: env!("CARGO_PKG_VERSION"),
     description: "Rich terminal interface for the Microchat harness",
     provided: CAP_UI_SHELL,
     requested: 0

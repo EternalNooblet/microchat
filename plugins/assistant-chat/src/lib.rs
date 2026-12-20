@@ -35,7 +35,7 @@ impl Plugin for AssistantChat {
 export_plugin!(
     plugin: AssistantChat,
     name: "microchat.assistant-chat",
-    version: "0.1.0",
+    version: env!("CARGO_PKG_VERSION"),
     description: "Sample chat plugin that calls the host model runtime",
     provided: CAP_CHAT_MESSAGE,
     requested: PERM_MODEL

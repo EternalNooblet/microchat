@@ -40,8 +40,20 @@ Options:
 
 - `--plugins-dir DIR` — plugin directory (default `plugins`)
 - `--data-dir DIR` — state and runtime data (default `microchat-data`)
+- `--version` — print the version, including the build hash in release builds
 
 The CLI provides a plain prompt with slash commands (`/help` lists them), background plugin hot-loading, and inline consent cards for new plugins. When the `microtui` plugin is approved and enabled in a terminal, the host opens a full-screen TUI with the same commands and consent flow, sidebars (`F2`), and path/command completion. Non-terminal sessions use the plain prompt.
+
+## Releasing
+
+Releases are automatic on every push to `main`; do not edit the workspace version manually. The next version is derived from conventional commits since the latest `vMAJOR.MINOR.PATCH` tag:
+
+- Breaking change (`!` after type/scope, or a `BREAKING CHANGE:` / `BREAKING-CHANGE:` footer) — major
+- `feat` — minor
+- `fix` and `perf` — patch
+- `docs`, `chore`, `test`, `ci`, `build`, `refactor`, `style`, and non-conventional commits — no release
+
+Pushes without a releasable commit publish nothing. Otherwise CI bumps the shared `[workspace.package]` version in `Cargo.toml` (and inherited entries in `Cargo.lock`), commits `chore(release): vX.Y.Z`, tags it as `vX.Y.Z`, builds Linux and Windows packages, and creates a GitHub release. Release assets and binaries include the short build hash: archives are named `microchat-<version>+<short-hash>-<platform>.<ext>`, and `microchat --version` prints `microchat <version>+<short-hash>`. The initial baseline tag is `v0.1.0`.
 
 ## Sample plugins
 

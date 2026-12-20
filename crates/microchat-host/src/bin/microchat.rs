@@ -55,6 +55,7 @@ fn usage() {
          \n\
          USAGE:\n\
          \x20 microchat [--plugins-dir DIR] [--data-dir DIR]\n\
+         \x20 microchat --version\n\
          \n\
          ENVIRONMENT:\n\
          \x20 MICROCHAT_PLUGINS_DIR   default ./plugins\n\
@@ -639,6 +640,14 @@ fn main() {
             }
             "--help" | "-h" => {
                 usage();
+                return;
+            }
+            "--version" | "-V" => {
+                println!(
+                    "microchat {}+{}",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("MICROCHAT_BUILD_HASH")
+                );
                 return;
             }
             other => {

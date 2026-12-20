@@ -2,34 +2,73 @@ name: Release
 
 on:
   push:
-    tags:
-      - "**"
+    branches: [main]
+
+permissions:
+  contents: write
 
 jobs:
-  gate:
+  prepare:
     runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.prepare.outputs.release }}
+      version: ${{ steps.prepare.outputs.version }}
+      tag: ${{ steps.prepare.outputs.tag }}
+      build_hash: ${{ steps.prepare.outputs.build_hash }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Verify tag is on main
+
+      - name: Bump version and tag release
+        id: prepare
+        shell: bash
         run: |
-          git fetch origin main
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          set -euo pipefail
+          output="$(python3 scripts/release_version.py)"
+          release="$(grep '^release=' <<<"$output" | tail -n 1 | cut -d= -f2)"
+          echo "release=${release}" >> "$GITHUB_OUTPUT"
+          if [ "$release" = "true" ]; then
+            version="$(grep '^version=' <<<"$output" | tail -n 1 | cut -d= -f2)"
+            tag="$(grep '^tag=' <<<"$output" | tail -n 1 | cut -d= -f2)"
+            echo "version=${version}" >> "$GITHUB_OUTPUT"
+            echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Cargo.toml Cargo.lock
+            git commit -m "chore(release): ${tag}"
+            git tag "${tag}"
+            git push origin HEAD:main
+            git push origin "refs/tags/${tag}"
+
+            echo "build_hash=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_hash=" >> "$GITHUB_OUTPUT"
+          fi
 
   build:
-    needs: gate
+    needs: prepare
+    if: needs.prepare.outputs.release == 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            archive: microchat-linux-x86_64.tar.gz
+            platform: linux-x86_64
+            archive_ext: tar.gz
           - os: windows-latest
-            archive: microchat-windows-x86_64.zip
+            platform: windows-x86_64
+            archive_ext: zip
     runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      BUILD_HASH: ${{ needs.prepare.outputs.build_hash }}
+      MICROCHAT_BUILD_HASH: ${{ needs.prepare.outputs.build_hash }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release --workspace
 
@@ -38,34 +77,37 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist/microchat-linux-x86_64
-          cp target/release/microchat dist/microchat-linux-x86_64/
-          cp target/release/libmicrochat_echo_chat.so dist/microchat-linux-x86_64/
-          cp target/release/libmicrochat_assistant_chat.so dist/microchat-linux-x86_64/
-          cp target/release/libmicrochat_microtui.so dist/microchat-linux-x86_64/
-          cp README.md LICENSE dist/microchat-linux-x86_64/
-          tar -czf "dist/${{ matrix.archive }}" -C dist microchat-linux-x86_64
+          name="microchat-${VERSION}+${BUILD_HASH}-${{ matrix.platform }}"
+          mkdir -p "dist/${name}"
+          cp target/release/microchat "dist/${name}/"
+          cp target/release/libmicrochat_echo_chat.so "dist/${name}/"
+          cp target/release/libmicrochat_assistant_chat.so "dist/${name}/"
+          cp target/release/libmicrochat_microtui.so "dist/${name}/"
+          cp README.md LICENSE "dist/${name}/"
+          tar -czf "dist/${name}.tar.gz" -C dist "${name}"
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist/microchat-windows-x86_64
-          cp target/release/microchat.exe dist/microchat-windows-x86_64/
-          cp target/release/microchat_echo_chat.dll dist/microchat-windows-x86_64/
-          cp target/release/microchat_assistant_chat.dll dist/microchat-windows-x86_64/
-          cp target/release/microchat_microtui.dll dist/microchat-windows-x86_64/
-          cp README.md LICENSE dist/microchat-windows-x86_64/
-          cd dist && 7z a "microchat-windows-x86_64.zip" microchat-windows-x86_64
+          name="microchat-${VERSION}+${BUILD_HASH}-${{ matrix.platform }}"
+          mkdir -p "dist/${name}"
+          cp target/release/microchat.exe "dist/${name}/"
+          cp target/release/microchat_echo_chat.dll "dist/${name}/"
+          cp target/release/microchat_assistant_chat.dll "dist/${name}/"
+          cp target/release/microchat_microtui.dll "dist/${name}/"
+          cp README.md LICENSE "dist/${name}/"
+          cd dist && 7z a "${name}.zip" "${name}"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.archive }}
-          path: dist/${{ matrix.archive }}
+          name: ${{ matrix.platform }}
+          path: dist/microchat-${{ needs.prepare.outputs.version }}+${{ needs.prepare.outputs.build_hash }}-${{ matrix.platform }}.${{ matrix.archive_ext }}
 
   release:
-    needs: build
+    needs: [prepare, build]
+    if: needs.prepare.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -78,8 +120,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            artifacts/microchat-linux-x86_64.tar.gz \
-            artifacts/microchat-windows-x86_64.zip \
-            --title "$GITHUB_REF_NAME" \
+          gh release create "${{ needs.prepare.outputs.tag }}" \
+            artifacts/* \
+            --verify-tag \
+            --title "Microchat ${{ needs.prepare.outputs.version }}+${{ needs.prepare.outputs.build_hash }}" \
             --generate-notes

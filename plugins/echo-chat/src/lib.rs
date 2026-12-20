@@ -29,7 +29,7 @@ impl Plugin for EchoChat {
 export_plugin!(
     plugin: EchoChat,
     name: "microchat.echo-chat",
-    version: "0.1.0",
+    version: env!("CARGO_PKG_VERSION"),
     description: "Sample chat plugin that echoes user messages",
     provided: CAP_CHAT_MESSAGE,
     requested: 0
