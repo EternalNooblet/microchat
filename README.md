@@ -1,6 +1,6 @@
 # Microchat
 
-A native Rust AI harness with in-process plugins. `microchat` is the only OS process; plugins are native libraries loaded and unloaded at runtime.
+A lightweight harness that runs AI assistants in a rich TUI chat where everything is a plugin. Add or remove plugins on the fly without restarting the harness. Everything including the plugins is written in Rust.
 
 ![microtui running in the Microchat terminal interface](docs/images/microtui-default.png)
 
