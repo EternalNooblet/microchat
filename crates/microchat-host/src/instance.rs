@@ -2,10 +2,11 @@
 //! callback table, cooperative cancellation, draining, and unloading.
 
 use microchat_api::{
-    required_permission_for_host_cap, status_name, HostApi, HostPollOut, InvocationHeader,
-    PluginInvokeRequest, PluginInvokeResponse, ABI_VERSION, MAX_INPUT_BYTES, MAX_RESPONSE_BYTES,
-    STATUS_CANCELLED, STATUS_INVALID_ARGUMENT, STATUS_NOT_FOUND, STATUS_OK, STATUS_PANIC,
-    STATUS_PERMISSION_DENIED, STATUS_PENDING, STATUS_UNSUPPORTED,
+    decode_parts, encode_provider, required_permission_for_host_cap, status_name,
+    HostApi, HostPollOut, InvocationHeader, PluginInvokeRequest, PluginInvokeResponse, ABI_VERSION,
+    HOST_CAP_PROVIDER, MAX_INPUT_BYTES, MAX_RESPONSE_BYTES, STATUS_CANCELLED,
+    STATUS_INVALID_ARGUMENT, STATUS_NOT_FOUND, STATUS_OK, STATUS_PANIC, STATUS_PERMISSION_DENIED,
+    STATUS_PENDING, STATUS_UNSUPPORTED,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -17,6 +18,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use crate::loader::{EntryPoints, NativeLibrary};
+use crate::provider_broker::ProviderBroker;
 use crate::runtime::{HostRuntime, RuntimeError, RuntimeRequest};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +90,7 @@ struct HostContext {
     identity: String,
     requested: u64,
     runtime: Arc<dyn HostRuntime>,
+    provider_broker: Arc<dyn ProviderBroker>,
     data_dir: PathBuf,
     instance_state: Arc<Mutex<InstanceState>>,
     host_calls: Mutex<HostCallTable>,
@@ -196,6 +199,7 @@ extern "C" fn host_call_start(
             handle
         };
         let runtime = ctx.runtime.clone();
+        let provider_broker = ctx.provider_broker.clone();
         let identity = ctx.identity.clone();
         let data_dir = ctx.data_dir.clone();
         let spawn_result = thread::Builder::new()
@@ -203,6 +207,8 @@ extern "C" fn host_call_start(
             .spawn(move || {
                 let result = if cancel.load(Ordering::SeqCst) {
                     Err(RuntimeError::Cancelled)
+                } else if capability == HOST_CAP_PROVIDER {
+                    dispatch_provider_request(&provider_broker, &payload, &cancel)
                 } else {
                     runtime.call(RuntimeRequest {
                         plugin_identity: &identity,
@@ -367,10 +373,41 @@ extern "C" fn host_free_buffer(ctx_ptr: *mut c_void, ptr: *mut u8, len: usize, c
     }));
 }
 
+fn dispatch_provider_request(
+    broker: &Arc<dyn ProviderBroker>,
+    payload: &[u8],
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, RuntimeError> {
+    let parts = decode_parts(payload)
+        .map_err(|e| RuntimeError::InvalidArgument(format!("malformed provider payload: {e}")))?;
+    match parts.first().map(|p| p.as_slice()) {
+        Some(b"list") if parts.len() == 1 => {
+            let entries = broker.list()?;
+            encode_provider(&entries)
+                .map_err(|e| RuntimeError::Io(format!("encode provider list: {e}")))
+        }
+        Some(b"call") if parts.len() == 4 => {
+            let identity = std::str::from_utf8(&parts[1])
+                .map_err(|_| RuntimeError::InvalidArgument("provider identity is not UTF-8".into()))?;
+            let method = std::str::from_utf8(&parts[2])
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .ok_or_else(|| {
+                    RuntimeError::InvalidArgument("provider method must be a u32".into())
+                })?;
+            broker.call(identity, method, &parts[3], cancel)
+        }
+        _ => Err(RuntimeError::InvalidArgument(
+            "provider call expects [list] or [call, identity, method, payload]".into(),
+        )),
+    }
+}
+
 fn build_host_context(
     info: &InstanceInfo,
     requested: u64,
     runtime: Arc<dyn HostRuntime>,
+    provider_broker: Arc<dyn ProviderBroker>,
     data_dir: PathBuf,
     instance_state: Arc<Mutex<InstanceState>>,
     logs: Arc<Mutex<Vec<LogEntry>>>,
@@ -391,6 +428,7 @@ fn build_host_context(
         identity: info.identity.clone(),
         requested,
         runtime,
+        provider_broker,
         data_dir,
         instance_state,
         host_calls: Mutex::new(HostCallTable {
@@ -465,6 +503,7 @@ impl PluginInstance {
         snapshot_bytes: &[u8],
         images_dir: &Path,
         runtime: Arc<dyn HostRuntime>,
+        provider_broker: Arc<dyn ProviderBroker>,
         data_dir: PathBuf,
         logs: Arc<Mutex<Vec<LogEntry>>>,
     ) -> Result<Arc<Self>, String> {
@@ -480,6 +519,7 @@ impl PluginInstance {
             &info,
             info.requested,
             runtime,
+            provider_broker,
             data_dir,
             state.clone(),
             logs,

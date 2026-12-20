@@ -13,3 +13,7 @@ path = "src/bin/microchat.rs"
 [dependencies]
 crossterm = "0.29"
 microchat-api = { path = "../microchat-api" }
+ureq = { version = "2.12.1", default-features = false, features = ["tls", "gzip"] }
+
+[dev-dependencies]
+serde_json = "1"

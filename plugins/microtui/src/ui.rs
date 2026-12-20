@@ -5,7 +5,7 @@ use crate::completion::{
 use crate::input::LineInput;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use microchat_sdk::{
-    UiAction, UiConsentCard, UiDecision, UiSnapshot, UiTranscriptKind,
+    UiAction, UiConsentCard, UiDecision, UiSecretPrompt, UiSnapshot, UiTranscriptKind,
 };
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -124,7 +124,14 @@ impl App {
     }
 
     fn sync_consent(&mut self, snapshot: &UiSnapshot) {
-        let current = snapshot.consent.as_ref().map(|card| card.hash.clone());
+        let current = if let Some(card) = snapshot.consent.as_ref() {
+            Some(card.hash.clone())
+        } else {
+            snapshot
+                .secret_prompt
+                .as_ref()
+                .map(|prompt| format!("secret:{}", prompt.key))
+        };
         if current != self.last_consent_hash {
             self.input.clear();
             self.completion = None;
@@ -139,7 +146,7 @@ impl App {
     fn handle_key(&mut self, key: KeyEvent, snapshot: &UiSnapshot) -> Option<UiAction> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let consent_active = snapshot.consent.is_some();
+        let consent_active = snapshot.consent.is_some() || snapshot.secret_prompt.is_some();
 
         if self.confirm_exit {
             match key.code {
@@ -351,7 +358,7 @@ impl App {
 
     fn submit(&mut self, snapshot: &UiSnapshot) -> Option<UiAction> {
         let text = self.input.text();
-        let consent_active = snapshot.consent.is_some();
+        let consent_active = snapshot.consent.is_some() || snapshot.secret_prompt.is_some();
         if !consent_active && text.trim().is_empty() {
             self.input.clear();
             self.completion = None;
@@ -553,13 +560,16 @@ impl App {
 
         self.render_input(frame, input_area, snapshot);
 
-        if snapshot.consent.is_none() {
+        if snapshot.consent.is_none() && snapshot.secret_prompt.is_none() {
             if let Some(menu) = self.completion.as_ref() {
                 self.render_completion(frame, area, input_area, menu);
             }
         }
         if let Some(card) = snapshot.consent.as_ref() {
             self.render_consent(frame, area, card);
+        }
+        if let Some(prompt) = snapshot.secret_prompt.as_ref() {
+            self.render_secret_prompt(frame, area, prompt);
         }
     }
 
@@ -736,7 +746,7 @@ impl App {
     }
 
     fn render_input(&self, frame: &mut Frame, area: Rect, snapshot: &UiSnapshot) {
-        let consent_active = snapshot.consent.is_some();
+        let consent_active = snapshot.consent.is_some() || snapshot.secret_prompt.is_some();
         let border_style = if consent_active {
             Style::default().fg(Color::Yellow)
         } else {
@@ -766,7 +776,11 @@ impl App {
             return;
         }
         if consent_active {
-            let hint = "Answer the plugin consent card above: y / n / Enter for later";
+            let hint = if snapshot.secret_prompt.is_some() {
+                "Enter the API key; input is masked. Submit an empty line to cancel"
+            } else {
+                "Answer the plugin consent card above: y / n / Enter for later"
+            };
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     truncate_to_width(hint, inner.width as usize),
@@ -903,6 +917,92 @@ impl App {
         state.select(Some(menu.selected.saturating_sub(start)));
         frame.render_widget(Clear, popup);
         frame.render_stateful_widget(list, popup, &mut state);
+    }
+
+    fn render_secret_prompt(&self, frame: &mut Frame, screen: Rect, prompt: &UiSecretPrompt) {
+        let width = 76u16.min(screen.width.saturating_sub(4));
+        let height = 9u16.min(screen.height.saturating_sub(2));
+        if width < 16 || height < 5 {
+            return;
+        }
+        let x = screen.x + (screen.width - width) / 2;
+        let y = screen.y + (screen.height - height) / 2;
+        let modal = Rect::new(x, y, width, height);
+        let block = Block::new()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Double)
+            .border_style(Style::default().fg(Color::Yellow))
+            .title(" API key entry ")
+            .title_style(
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .style(Style::default().bg(Color::Rgb(18, 22, 30)));
+        let inner = block.inner(modal);
+        frame.render_widget(Clear, modal);
+        frame.render_widget(block, modal);
+        if inner.width == 0 || inner.height < 3 {
+            return;
+        }
+        let width_chars = inner.width as usize;
+        let prompt_y = inner.y + inner.height - 2;
+        let input_y = inner.y + inner.height - 1;
+        let fields_height = prompt_y.saturating_sub(inner.y) as usize;
+        let mut lines: Vec<Line> = Vec::new();
+        for wrapped in wrap_text(&prompt.label, width_chars) {
+            lines.push(Line::from(Span::styled(
+                wrapped,
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            "Input is hidden and is not saved to history or transcripts.",
+            Style::default().fg(Color::Gray),
+        )));
+        if lines.len() > fields_height {
+            lines.truncate(fields_height);
+        }
+        frame.render_widget(
+            Paragraph::new(lines),
+            Rect::new(
+                inner.x,
+                inner.y,
+                inner.width,
+                fields_height.min(u16::MAX as usize) as u16,
+            ),
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_to_width(
+                    "Enter to save · empty line to cancel · Esc clears input",
+                    width_chars,
+                ),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ))),
+            Rect::new(inner.x, prompt_y, inner.width, 1),
+        );
+        let masked = LineInput {
+            chars: vec!['*'; self.input.chars.len()],
+            cursor: self.input.cursor,
+        };
+        if let Some((cursor_x, cursor_y)) = render_input_line(
+            frame,
+            inner.x,
+            input_y,
+            inner.width,
+            "> ",
+            &masked,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ) {
+            frame.set_cursor_position(Position::new(cursor_x, cursor_y));
+        }
     }
 
     fn render_consent(&self, frame: &mut Frame, screen: Rect, card: &UiConsentCard) {
@@ -1244,6 +1344,7 @@ mod tests {
                 message: "initialized".into(),
             }],
             consent: None,
+            secret_prompt: None,
             transcript: vec![microchat_sdk::UiTranscriptEntry::new(
                 UiTranscriptKind::Info,
                 "Microchat ready. Type /help for commands.",
@@ -1300,5 +1401,22 @@ mod tests {
         terminal
             .draw(|frame| app.render(frame, &snapshot))
             .unwrap();
+
+        snapshot.consent = None;
+        snapshot.secret_prompt = Some(UiSecretPrompt {
+            key: "demo".into(),
+            label: "API key for demo".into(),
+        });
+        app.sync_consent(&snapshot);
+        app.input.set_text("synthetic-secret");
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| app.render(frame, &snapshot))
+            .unwrap();
+        let action = app.submit(&snapshot).expect("secret submit");
+        assert_eq!(action.text, "synthetic-secret");
+        assert!(app.history.is_empty());
+        assert!(app.input.text().is_empty());
     }
 }

@@ -5,12 +5,14 @@
 
 use microchat_api::{
     format_bits, UiActivePluginInfo, UiCommandInfo, UiConsentCard, UiDecision, UiFileInfo,
-    UiInvalidFileInfo, UiLogInfo, UiSnapshot, UiTranscriptEntry, UiTranscriptKind, CAP_UI_SHELL,
+    UiInvalidFileInfo, UiLogInfo, UiSecretPrompt, UiSnapshot, UiTranscriptEntry, UiTranscriptKind,
+    CAP_CHAT_MESSAGE, CAP_UI_SHELL, METHOD_CHAT_CONTROL, STATUS_UNSUPPORTED,
 };
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::state::{read_secret_keys, valid_secret_key, write_secret};
 use crate::{
     ConsentStatus, DeleteOutcome, FsEvent, Manager, PluginFileView, SourceStatus,
 };
@@ -36,6 +38,31 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "/scan",
         args: "",
         description: "rescan the plugins directory",
+    },
+    CommandSpec {
+        name: "/providers",
+        args: "",
+        description: "list LLM providers and key status",
+    },
+    CommandSpec {
+        name: "/provider",
+        args: "<id>",
+        description: "select LLM provider",
+    },
+    CommandSpec {
+        name: "/model",
+        args: "<id>",
+        description: "select LLM model",
+    },
+    CommandSpec {
+        name: "/key",
+        args: "<name>",
+        description: "set an API key with hidden input",
+    },
+    CommandSpec {
+        name: "/keys",
+        args: "",
+        description: "list configured API key names",
     },
     CommandSpec {
         name: "/accept",
@@ -78,6 +105,29 @@ pub const COMMANDS: &[CommandSpec] = &[
 pub struct ShellResponse {
     pub messages: Vec<UiTranscriptEntry>,
     pub exit: bool,
+}
+
+fn provider_control_lines(manager: &Manager, payload: &str) -> Vec<String> {
+    let results = manager.route_capability(
+        CAP_CHAT_MESSAGE,
+        METHOD_CHAT_CONTROL,
+        payload.as_bytes(),
+    );
+    let mut lines = Vec::new();
+    for result in results {
+        match result.result {
+            Ok(bytes) => lines.push(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(error) if error.status == STATUS_UNSUPPORTED => {}
+            Err(error) => lines.push(format!(
+                "{} {}: error: {error}",
+                result.plugin, result.version
+            )),
+        }
+    }
+    if lines.is_empty() {
+        lines.push("No chat plugin handled provider control (enable microproviders).".to_string());
+    }
+    lines
 }
 
 impl ShellResponse {
@@ -648,12 +698,19 @@ fn classify_text(text: &str) -> UiTranscriptKind {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct SecretPrompt {
+    pub key: String,
+    pub label: String,
+}
+
 pub struct ShellSession {
     manager: Arc<Manager>,
     session_id: u64,
     consent_queue: VecDeque<PluginFileView>,
     prompted: HashSet<String>,
     current_consent: Option<PluginFileView>,
+    secret_prompt: Option<SecretPrompt>,
     transcript: Vec<UiTranscriptEntry>,
 }
 
@@ -666,6 +723,7 @@ impl ShellSession {
             consent_queue: VecDeque::new(),
             prompted: HashSet::new(),
             current_consent: None,
+            secret_prompt: None,
             transcript: Vec::new(),
         };
         let startup = startup_lines(&shell.manager);
@@ -694,6 +752,10 @@ impl ShellSession {
         self.current_consent.as_ref().map(|card| card.hash.as_str())
     }
 
+    pub fn secret_prompt(&self) -> Option<&SecretPrompt> {
+        self.secret_prompt.as_ref()
+    }
+
     pub fn transcript(&self) -> &[UiTranscriptEntry] {
         &self.transcript
     }
@@ -716,7 +778,7 @@ impl ShellSession {
     }
 
     fn activate_next_card(&mut self) -> bool {
-        if self.current_consent.is_some() {
+        if self.current_consent.is_some() || self.secret_prompt.is_some() {
             return false;
         }
         let Some(file) = self.consent_queue.pop_front() else {
@@ -741,6 +803,27 @@ impl ShellSession {
     }
 
     pub fn submit_line(&mut self, line: &str) -> ShellResponse {
+        if let Some(prompt) = self.secret_prompt.clone() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                self.secret_prompt = None;
+                let messages = self.record_lines(vec![format!(
+                    "Cancelled API key entry for {}.",
+                    prompt.key
+                )]);
+                self.activate_next_card();
+                return ShellResponse::new(messages, false);
+            }
+            let messages = match write_secret(self.manager.data_dir(), &prompt.key, trimmed) {
+                Ok(()) => {
+                    self.secret_prompt = None;
+                    self.activate_next_card();
+                    self.record_lines(vec![format!("Saved API key for {}.", prompt.key)])
+                }
+                Err(error) => self.record_lines(vec![format!("key failed: {error}")]),
+            };
+            return ShellResponse::new(messages, false);
+        }
         if let Some(card) = self.current_consent.clone() {
             let (resolved, lines) =
                 handle_consent_answer(&self.manager, &card, line, &mut self.prompted);
@@ -880,6 +963,62 @@ impl ShellSession {
                 },
                 None => (false, vec!["Usage: /delete <plugin name>".to_string()]),
             },
+            "/providers" => (false, provider_control_lines(&self.manager, "providers")),
+            "/provider" => match argument {
+                Some(id) => (
+                    false,
+                    provider_control_lines(&self.manager, &format!("provider {id}")),
+                ),
+                None => (false, vec!["Usage: /provider <provider id>".to_string()]),
+            },
+            "/model" => match argument {
+                Some(id) => (
+                    false,
+                    provider_control_lines(&self.manager, &format!("model {id}")),
+                ),
+                None => (false, vec!["Usage: /model <model id>".to_string()]),
+            },
+            "/key" => match argument {
+                Some(key) => {
+                    if !valid_secret_key(key) {
+                        (
+                            false,
+                            vec![
+                                "Key name must use letters, digits, '.', '_' or '-'.".to_string(),
+                            ],
+                        )
+                    } else {
+                        let label = format!("API key for {key}");
+                        self.secret_prompt = Some(SecretPrompt {
+                            key: key.to_string(),
+                            label: label.clone(),
+                        });
+                        (
+                            false,
+                            vec![format!(
+                                "Enter {label} (input hidden). Press Enter on an empty line to cancel."
+                            )],
+                        )
+                    }
+                }
+                None => (
+                    false,
+                    vec!["Usage: /key <provider key name>".to_string()],
+                ),
+            },
+            "/keys" => match read_secret_keys(self.manager.data_dir()) {
+                Ok(keys) if keys.is_empty() => {
+                    (false, vec!["(no API keys configured)".to_string()])
+                }
+                Ok(keys) => {
+                    let mut lines = vec!["Configured API keys:".to_string()];
+                    for key in keys {
+                        lines.push(format!("  {key}"));
+                    }
+                    (false, lines)
+                }
+                Err(error) => (false, vec![format!("keys failed: {error}")]),
+            },
             "/logs" => (false, logs_lines(&self.manager)),
             "/quit" | "/exit" => (true, Vec::new()),
             _ => (
@@ -980,6 +1119,10 @@ impl ShellSession {
             active_without_file,
             logs,
             consent,
+            secret_prompt: self.secret_prompt.as_ref().map(|prompt| UiSecretPrompt {
+                key: prompt.key.clone(),
+                label: prompt.label.clone(),
+            }),
             transcript,
         }
     }
@@ -1099,5 +1242,57 @@ mod tests {
         assert_eq!(lines[2], "demo plugin");
         assert!(lines.contains(&"provides: chat.message".to_string()));
         assert!(lines.contains(&"requests: model.call".to_string()));
+    }
+
+    #[test]
+    fn key_command_prompts_hidden_entry_and_never_echoes_secret() {
+        let (manager, root) = test_manager("keys");
+        let mut shell = ShellSession::new(manager.clone());
+        let secret = "synthetic-secret-value-123";
+
+        let response = shell.submit_line("/key opencode-go");
+        assert!(response.messages[0].text.contains("input hidden"));
+        let prompt = shell.secret_prompt().cloned().expect("secret prompt");
+        assert_eq!(prompt.key, "opencode-go");
+        let snapshot = shell.ui_snapshot();
+        assert_eq!(
+            snapshot.secret_prompt,
+            Some(UiSecretPrompt {
+                key: "opencode-go".into(),
+                label: "API key for opencode-go".into(),
+            })
+        );
+
+        let response = shell.submit_line(secret);
+        assert_eq!(response.messages[0].text, "Saved API key for opencode-go.");
+        assert!(shell.secret_prompt().is_none());
+        assert!(!shell
+            .transcript()
+            .iter()
+            .any(|entry| entry.text.contains(secret)));
+        let stored = fs::read_to_string(manager.data_dir().join("secrets")).unwrap();
+        assert!(stored.contains(&format!("opencode-go = {secret}")));
+
+        let response = shell.submit_line("/keys");
+        let text = response
+            .messages
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("opencode-go"));
+        assert!(!text.contains(secret));
+
+        let response = shell.submit_line("/key bad name");
+        assert!(response.messages[0].text.contains("Key name must use"));
+        let response = shell.submit_line("/key commandcode-goat");
+        assert!(response.messages[0].text.contains("input hidden"));
+        let response = shell.submit_line("");
+        assert!(response.messages[0].text.contains("Cancelled"));
+        assert!(shell.secret_prompt().is_none());
+
+        let response = shell.submit_line("/providers");
+        assert!(response.messages[0].text.contains("No chat plugin handled"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

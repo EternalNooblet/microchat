@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-pub const UI_PROTOCOL_VERSION: u32 = 1;
+pub const UI_PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiActionKind {
@@ -131,6 +131,12 @@ impl UiTranscriptEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiSecretPrompt {
+    pub key: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiSnapshot {
     pub plugins_dir: String,
     pub data_dir: String,
@@ -141,6 +147,7 @@ pub struct UiSnapshot {
     pub active_without_file: Vec<UiActivePluginInfo>,
     pub logs: Vec<UiLogInfo>,
     pub consent: Option<UiConsentCard>,
+    pub secret_prompt: Option<UiSecretPrompt>,
     pub transcript: Vec<UiTranscriptEntry>,
 }
 
@@ -369,6 +376,15 @@ pub fn encode_ui_snapshot(snapshot: &UiSnapshot) -> Vec<u8> {
         None => enc.u8(0),
     }
 
+    match &snapshot.secret_prompt {
+        Some(prompt) => {
+            enc.u8(1);
+            enc.str(&prompt.key);
+            enc.str(&prompt.label);
+        }
+        None => enc.u8(0),
+    }
+
     enc.count(snapshot.transcript.len());
     for entry in &snapshot.transcript {
         enc.u8(entry.kind as u8);
@@ -471,6 +487,15 @@ pub fn decode_ui_snapshot(bytes: &[u8]) -> Result<UiSnapshot, UiDecodeError> {
         _ => return Err(UiDecodeError),
     };
 
+    let secret_prompt = match dec.u8()? {
+        0 => None,
+        1 => Some(UiSecretPrompt {
+            key: dec.str()?,
+            label: dec.str()?,
+        }),
+        _ => return Err(UiDecodeError),
+    };
+
     let transcript_count = dec.count()?;
     let mut transcript = Vec::with_capacity(transcript_count);
     for _ in 0..transcript_count {
@@ -500,6 +525,7 @@ pub fn decode_ui_snapshot(bytes: &[u8]) -> Result<UiSnapshot, UiDecodeError> {
         active_without_file,
         logs,
         consent,
+        secret_prompt,
         transcript,
     })
 }
@@ -553,6 +579,10 @@ mod tests {
                 hash: "def456".into(),
                 provided: "chat.message".into(),
                 requested: "model.call".into(),
+            }),
+            secret_prompt: Some(UiSecretPrompt {
+                key: "demo".into(),
+                label: "API key for demo".into(),
             }),
             transcript: vec![
                 UiTranscriptEntry::new(UiTranscriptKind::Info, "hello"),

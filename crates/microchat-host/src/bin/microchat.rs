@@ -91,13 +91,13 @@ impl LineEditor {
         }
     }
 
-    fn extra_lines(&self, consent_active: bool) -> Vec<String> {
+    fn extra_lines(&self, modal_active: bool) -> Vec<String> {
         if self.confirm_exit {
             return vec![
                 "  Exit microchat? Press Ctrl-C or Ctrl-D again to exit, Esc to cancel.".to_string(),
             ];
         }
-        if consent_active || !self.completion_open {
+        if modal_active || !self.completion_open {
             return Vec::new();
         }
         let matches = completion_matches(&self.buffer);
@@ -121,20 +121,20 @@ impl LineEditor {
         self.drawn_extra = 0;
     }
 
-    fn redraw(&mut self, consent_active: bool) {
-        let prompt = if consent_active {
-            CONSENT_PROMPT
+    fn redraw(&mut self, prompt: &str, modal_active: bool, masked: bool) {
+        let shown: String = if masked {
+            "*".repeat(self.buffer.chars().count())
         } else {
-            "> "
+            self.buffer.clone()
         };
-        let extras = self.extra_lines(consent_active);
+        let extras = self.extra_lines(modal_active);
         let mut out = String::from("\r");
         if self.drawn_extra > 0 {
             out.push_str(&format!("\x1b[{}A", self.drawn_extra));
         }
         out.push_str("\x1b[J");
         out.push_str(prompt);
-        out.push_str(&self.buffer);
+        out.push_str(&shown);
         for line in &extras {
             out.push('\n');
             out.push_str(line);
@@ -143,7 +143,7 @@ impl LineEditor {
         if count > 0 {
             out.push_str(&format!("\x1b[{}A", count));
             out.push('\r');
-            let column = display_width(prompt) + display_width(&self.buffer);
+            let column = display_width(prompt) + display_width(&shown);
             if column > 0 {
                 out.push_str(&format!("\x1b[{}C", column));
             }
@@ -201,12 +201,28 @@ fn print_entries(entries: &[UiTranscriptEntry]) {
     }
 }
 
-fn render_pipe_prompt(consent_active: bool) {
-    if consent_active {
-        print!("{CONSENT_PROMPT}");
+fn prompt_for(shell: &ShellSession) -> (String, bool, bool) {
+    if let Some(prompt) = shell.secret_prompt() {
+        (
+            format!("{}: ", prompt.label),
+            true,
+            true,
+        )
+    } else if shell.current_consent().is_some() {
+        (CONSENT_PROMPT.to_string(), true, false)
     } else {
-        print!("> ");
+        ("> ".to_string(), false, false)
     }
+}
+
+fn redraw_prompt(editor: &mut LineEditor, shell: &ShellSession) {
+    let (prompt, modal_active, masked) = prompt_for(shell);
+    editor.redraw(&prompt, modal_active, masked);
+}
+
+fn render_pipe_prompt(shell: &ShellSession) {
+    let (prompt, _, _) = prompt_for(shell);
+    print!("{prompt}");
     let _ = io::stdout().flush();
 }
 
@@ -253,7 +269,8 @@ fn handle_cli_fs_event(
                 editor.reset_for_prompt_change();
             }
         }
-        editor.redraw(shell.current_consent().is_some());
+        editor.completion_open = false;
+        redraw_prompt(editor, shell);
     }
 }
 
@@ -286,7 +303,8 @@ fn run_interactive_cli(
         }
     };
 
-    editor.redraw(shell.current_consent().is_some());
+    editor.completion_open = false;
+    redraw_prompt(&mut editor, shell);
     let mut outcome = CliOutcome::Finished;
 
     'main: loop {
@@ -341,7 +359,7 @@ fn run_interactive_cli(
                 break 'main;
             }
         };
-        let consent_active = shell.current_consent().is_some();
+        let (_, modal_active, _) = prompt_for(shell);
         if editor.confirm_exit {
             match key {
                 Key::CtrlC | Key::CtrlD => {
@@ -350,7 +368,7 @@ fn run_interactive_cli(
                 }
                 Key::Escape => {
                     editor.confirm_exit = false;
-                    editor.redraw(consent_active);
+                    redraw_prompt(&mut editor, shell);
                 }
                 _ => {}
             }
@@ -360,7 +378,7 @@ fn run_interactive_cli(
             Key::CtrlC | Key::CtrlD => {
                 editor.completion_open = false;
                 editor.confirm_exit = true;
-                editor.redraw(consent_active);
+                redraw_prompt(&mut editor, shell);
             }
             Key::Escape => {
                 if editor.completion_open {
@@ -368,10 +386,10 @@ fn run_interactive_cli(
                 } else {
                     editor.buffer.clear();
                 }
-                editor.redraw(consent_active);
+                redraw_prompt(&mut editor, shell);
             }
             Key::Tab => {
-                if !consent_active && completion_eligible(&editor.buffer) {
+                if !modal_active && completion_eligible(&editor.buffer) {
                     if editor.completion_open {
                         let matches = completion_matches(&editor.buffer);
                         if matches.len() == 1 {
@@ -381,26 +399,31 @@ fn run_interactive_cli(
                     } else {
                         editor.completion_open = true;
                     }
-                    editor.redraw(false);
+                    redraw_prompt(&mut editor, shell);
                 }
             }
             Key::Enter => {
                 let line = editor.take_buffer();
                 editor.clear_block();
                 let before = card_key(shell);
+                let before_secret = shell.secret_prompt().map(|prompt| prompt.key.clone());
                 let response = shell.submit_line(&line);
                 print_entries(&response.messages);
                 if response.exit {
                     break 'main;
                 }
                 let after = card_key(shell);
+                let after_secret = shell.secret_prompt().map(|prompt| prompt.key.clone());
                 if before != after {
                     if let Some(card) = shell.current_consent() {
                         print_consent_card(card);
                         editor.reset_for_prompt_change();
                     }
                 }
-                editor.redraw(shell.current_consent().is_some());
+                if before_secret != after_secret {
+                    editor.reset_for_prompt_change();
+                }
+                redraw_prompt(&mut editor, shell);
             }
             Key::Backspace => {
                 if !editor.buffer.is_empty() {
@@ -408,7 +431,7 @@ fn run_interactive_cli(
                     if editor.completion_open && !completion_eligible(&editor.buffer) {
                         editor.completion_open = false;
                     }
-                    editor.redraw(consent_active);
+                    redraw_prompt(&mut editor, shell);
                 }
             }
             Key::Char(ch) => {
@@ -416,7 +439,7 @@ fn run_interactive_cli(
                 if editor.completion_open && !completion_eligible(&editor.buffer) {
                     editor.completion_open = false;
                 }
-                editor.redraw(consent_active);
+                redraw_prompt(&mut editor, shell);
             }
         }
         if allow_tui && active_ui_plugin(manager).is_some() {
@@ -446,8 +469,7 @@ fn run_pipe_cli(
     if let Some(card) = shell.current_consent() {
         print_consent_card(card);
     }
-    render_pipe_prompt(shell.current_consent().is_some());
-
+    render_pipe_prompt(shell);
     let (ui_tx, ui_rx) = mpsc::channel::<UiEvent>();
     let input_tx = ui_tx.clone();
     thread::spawn(move || line_input_loop(input_tx));
@@ -474,7 +496,7 @@ fn run_pipe_cli(
                     println!();
                     print_entries(&response.messages);
                     print_new_consent_card(shell, before, after);
-                    render_pipe_prompt(shell.current_consent().is_some());
+                    render_pipe_prompt(shell);
                 }
             }
             Ok(UiEvent::Line(Some(line))) => {
@@ -486,7 +508,7 @@ fn run_pipe_cli(
                 }
                 let after = card_key(shell);
                 print_new_consent_card(shell, before, after);
-                render_pipe_prompt(shell.current_consent().is_some());
+                render_pipe_prompt(shell);
             }
             Err(_) => break,
         }

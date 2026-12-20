@@ -4,6 +4,7 @@
 pub mod instance;
 pub mod loader;
 pub mod manager;
+pub mod provider_broker;
 pub mod runtime;
 pub mod sha256;
 pub mod shell;
@@ -15,4 +16,5 @@ pub use manager::{
     ManagerConfig, ManagerError, ManagerWatcher, PluginFileView, RouteResult, SourceStatus,
     HOST_ABI_VERSION,
 };
+pub use provider_broker::{ProviderBroker, ProviderRegistry};
 pub use runtime::{DefaultHostRuntime, HostRuntime, RuntimeError, RuntimeRequest};

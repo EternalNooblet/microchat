@@ -1,7 +1,7 @@
 # Microchat Rust AI Harness — Architecture Plan
 
 Date: 2026-12-18
-Status: Core architecture, plugin lifecycle, host runtime capabilities, session routing, the host-driven `ui.shell` protocol, and the first real UI plugin (`microtui`) are implemented and verified. Remaining open work: complete initial feature list, plugin-owned providers/tools, and production model/HTTP backends.
+Status: Core architecture, plugin lifecycle, host runtime capabilities, session routing, the host-driven `ui.shell` protocol, the first real UI plugin (`microtui`), HTTPS/headers host HTTP, the host-mediated provider broker, `microproviders`, and the first two provider plugins (OpenCode Go and CommandCode GOAT) are implemented and verified. Remaining open work: complete initial feature list, tools, streaming providers, and richer provider catalog tooling.
 
 ## Goal
 

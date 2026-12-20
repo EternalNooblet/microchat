@@ -9,8 +9,7 @@ use microchat_api::{
 };
 use std::fmt;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -124,73 +123,77 @@ impl DefaultHostRuntime {
         Ok(format!("[model:{model}] {prompt}").into_bytes())
     }
 
-    fn http(payload: &[u8], cancel: &AtomicBool) -> Result<Vec<u8>, RuntimeError> {
-        let parts = Self::parts(payload).map_err(RuntimeError::InvalidArgument)?;
-        if parts.len() < 2 || parts.len() > 3 {
-            return Err(RuntimeError::InvalidArgument(
-                "http call expects [method, url] or [method, url, body]".into(),
-            ));
+    fn parse_http_headers(block: &[u8]) -> Result<Vec<(String, String)>, RuntimeError> {
+        let text = std::str::from_utf8(block)
+            .map_err(|_| RuntimeError::InvalidArgument("HTTP headers are not UTF-8".into()))?;
+        let mut headers = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (name, value) = line.split_once(':').ok_or_else(|| {
+                RuntimeError::InvalidArgument(format!("malformed HTTP header line: {line}"))
+            })?;
+            let name = name.trim();
+            let value = value.trim();
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "invalid HTTP header name: {name}"
+                )));
+            }
+            if value.bytes().any(|b| b == b'\r' || b == b'\n' || b < 0x20) {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "invalid HTTP header value for {name}"
+                )));
+            }
+            headers.push((name.to_string(), value.to_string()));
         }
-        let method = Self::utf8_part(&parts, 0, "method").map_err(RuntimeError::InvalidArgument)?;
-        let url = Self::utf8_part(&parts, 1, "url").map_err(RuntimeError::InvalidArgument)?;
-        let body = parts.get(2).map(|b| b.as_slice()).unwrap_or(&[]);
-        let method_ok = ["GET", "POST", "PUT", "DELETE", "HEAD"]
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(&method));
-        if !method_ok {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "unsupported HTTP method {method}"
-            )));
+        Ok(headers)
+    }
+
+    fn format_response_headers(response: &ureq::Response) -> String {
+        let mut out = String::new();
+        for name in response.headers_names() {
+            if let Some(value) = response.header(&name) {
+                if value.bytes().any(|b| b == b'\r' || b == b'\n') {
+                    continue;
+                }
+                out.push_str(&name);
+                out.push_str(": ");
+                out.push_str(value);
+                out.push('\n');
+            }
         }
-        let rest = url
-            .strip_prefix("http://")
-            .ok_or_else(|| RuntimeError::Unsupported("only plain http:// URLs are supported".into()))?;
-        let (authority, path) = match rest.find('/') {
-            Some(pos) => (&rest[..pos], &rest[pos..]),
-            None => (rest, "/"),
-        };
-        if authority.is_empty() {
-            return Err(RuntimeError::InvalidArgument("empty HTTP host".into()));
-        }
-        let addr = if authority.contains(':') {
-            authority.to_string()
-        } else {
-            format!("{authority}:80")
-        };
-        let socket_addr = std::net::ToSocketAddrs::to_socket_addrs(&addr)
-            .map_err(|e| RuntimeError::Io(format!("resolve {addr}: {e}")))?
-            .next()
-            .ok_or_else(|| RuntimeError::Io(format!("no address for {addr}")))?;
-        Self::check_cancel(cancel)?;
-        let mut stream = TcpStream::connect_timeout(&socket_addr, Duration::from_secs(5))
-            .map_err(|e| RuntimeError::Io(format!("connect {addr}: {e}")))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-        let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        );
-        stream
-            .write_all(request.as_bytes())
-            .and_then(|_| stream.write_all(body))
-            .map_err(|e| RuntimeError::Io(format!("write request: {e}")))?;
-        const MAX_HTTP_RESPONSE: usize = 4 * 1024 * 1024;
-        let mut raw = Vec::new();
+        out
+    }
+
+    fn read_http_body(
+        response: ureq::Response,
+        cancel: &AtomicBool,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, RuntimeError> {
+        let mut reader = response.into_reader();
+        let mut body = Vec::new();
         let mut buf = [0u8; 8192];
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             Self::check_cancel(cancel)?;
-            if raw.len() >= MAX_HTTP_RESPONSE {
-                break;
-            }
             if Instant::now() >= deadline {
                 return Err(RuntimeError::Io("HTTP response timed out".into()));
             }
-            match stream.read(&mut buf) {
+            match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let remaining = MAX_HTTP_RESPONSE - raw.len();
-                    raw.extend_from_slice(&buf[..n.min(remaining)]);
+                    let remaining = max_bytes.saturating_sub(body.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&buf[..n.min(remaining)]);
                 }
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
@@ -204,24 +207,90 @@ impl DefaultHostRuntime {
             }
         }
         Self::check_cancel(cancel)?;
-        let split = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| RuntimeError::Io("malformed HTTP response".into()))?;
-        let headers = String::from_utf8_lossy(&raw[..split]);
-        let status_line = headers.lines().next().unwrap_or("");
-        let status = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-        let response_body = &raw[split + 4..];
-        if (200..300).contains(&status) {
-            Ok(response_body.to_vec())
+        Ok(body)
+    }
+
+    fn http(payload: &[u8], cancel: &AtomicBool) -> Result<Vec<u8>, RuntimeError> {
+        const MAX_HTTP_RESPONSE: usize = 16 * 1024 * 1024;
+        let parts = Self::parts(payload).map_err(RuntimeError::InvalidArgument)?;
+        let (method, url, headers, body, structured) = match parts.len() {
+            2 | 3 => (
+                Self::utf8_part(&parts, 0, "method").map_err(RuntimeError::InvalidArgument)?,
+                Self::utf8_part(&parts, 1, "url").map_err(RuntimeError::InvalidArgument)?,
+                Vec::new(),
+                parts.get(2).map(|b| b.as_slice()).unwrap_or(&[]),
+                false,
+            ),
+            4 => (
+                Self::utf8_part(&parts, 0, "method").map_err(RuntimeError::InvalidArgument)?,
+                Self::utf8_part(&parts, 1, "url").map_err(RuntimeError::InvalidArgument)?,
+                Self::parse_http_headers(&parts[2])?,
+                parts[3].as_slice(),
+                true,
+            ),
+            _ => {
+                return Err(RuntimeError::InvalidArgument(
+                    "http call expects [method, url], [method, url, body], or [method, url, headers, body]"
+                        .into(),
+                ))
+            }
+        };
+        let method_upper = method.to_ascii_uppercase();
+        if !["GET", "POST", "PUT", "DELETE", "HEAD"]
+            .iter()
+            .any(|m| *m == method_upper)
+        {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "unsupported HTTP method {method}"
+            )));
+        }
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(RuntimeError::InvalidArgument(
+                "URL must start with http:// or https://".into(),
+            ));
+        }
+        Self::check_cancel(cancel)?;
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120))
+            .build();
+        let mut request = agent.request(&method_upper, &url);
+        for (name, value) in &headers {
+            request = request.set(name, value);
+        }
+        let outcome = if body.is_empty() && (method_upper == "GET" || method_upper == "HEAD") {
+            request.call()
+        } else {
+            request.send_bytes(body)
+        };
+        Self::check_cancel(cancel)?;
+        let result = match outcome {
+            Ok(response) => Ok(response),
+            Err(ureq::Error::Status(_, response)) => Ok(response),
+            Err(ureq::Error::Transport(error)) => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(RuntimeError::Cancelled);
+                }
+                Err(RuntimeError::Io(format!("HTTP request failed: {error}")))
+            }
+        };
+        let response = result?;
+        let status = response.status();
+        let headers_block = Self::format_response_headers(&response);
+        let response_body = Self::read_http_body(response, cancel, MAX_HTTP_RESPONSE)?;
+        if structured {
+            let status_bytes = status.to_string();
+            Ok(encode_parts(&[
+                status_bytes.as_bytes(),
+                headers_block.as_bytes(),
+                &response_body,
+            ]))
+        } else if (200..300).contains(&status) {
+            Ok(response_body)
         } else {
             Err(RuntimeError::Io(format!(
                 "HTTP {status}: {}",
-                String::from_utf8_lossy(response_body)
+                String::from_utf8_lossy(&response_body)
             )))
         }
     }
@@ -511,6 +580,7 @@ impl HostRuntime for DefaultHostRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::net::TcpListener;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -637,6 +707,87 @@ mod tests {
         let payload = encode_parts(&[b"GET", url.as_bytes()]);
         let response = DefaultHostRuntime::http(&payload, &cancel).unwrap();
         assert_eq!(response, b"ok");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_structured_request_sends_headers_and_reports_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                    let headers = String::from_utf8_lossy(&raw[..split]).to_lowercase();
+                    if headers.contains("content-length: 4") && raw.len() >= split + 4 + 4 {
+                        break;
+                    }
+                }
+            }
+            let request = String::from_utf8_lossy(&raw);
+            assert!(request.contains("Authorization: Bearer test-token"));
+            assert!(request.ends_with("body"));
+            stream
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nX-Test: yes\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .unwrap();
+        });
+        let cancel = AtomicBool::new(false);
+        let url = format!("http://{addr}/v1/test");
+        let headers = b"Authorization: Bearer test-token\nContent-Type: application/json";
+        let payload = encode_parts(&[b"POST", url.as_bytes(), headers, b"body"]);
+        let response = DefaultHostRuntime::http(&payload, &cancel).unwrap();
+        let parts = decode_parts(&response).unwrap();
+        assert_eq!(parts[0], b"201");
+        let response_headers = String::from_utf8_lossy(&parts[1]).to_lowercase();
+        assert!(response_headers.contains("content-type: application/json"));
+        assert!(response_headers.contains("x-test: yes"));
+        assert_eq!(parts[2], b"{}");
+        server.join().unwrap();
+
+        let bad = encode_parts(&[b"GET", url.as_bytes(), b"Bad Header: x", b""]);
+        assert!(matches!(
+            DefaultHostRuntime::http(&bad, &cancel),
+            Err(RuntimeError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn http_structured_non_2xx_returns_status_and_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                stream
+                    .write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 7\r\nConnection: close\r\n\r\ndenied!",
+                    )
+                    .unwrap();
+            }
+        });
+        let cancel = AtomicBool::new(false);
+        let url = format!("http://{addr}/v1/denied");
+        let payload = encode_parts(&[b"GET", url.as_bytes(), b"", b""]);
+        let response = DefaultHostRuntime::http(&payload, &cancel).unwrap();
+        let parts = decode_parts(&response).unwrap();
+        assert_eq!(parts[0], b"401");
+        assert_eq!(parts[2], b"denied!");
+
+        let legacy = encode_parts(&[b"GET", url.as_bytes()]);
+        let error = DefaultHostRuntime::http(&legacy, &cancel).unwrap_err();
+        assert!(error.to_string().contains("HTTP 401"));
         server.join().unwrap();
     }
 }

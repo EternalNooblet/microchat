@@ -1,0 +1,12 @@
+[package]
+name = "microchat-plugin-provider-commandcode-goat"
+version.workspace = true
+edition = "2021"
+
+[lib]
+name = "microchat_provider_commandcode_goat"
+crate-type = ["cdylib"]
+
+[dependencies]
+microchat-sdk = { path = "../../crates/microchat-sdk" }
+serde_json = "1"

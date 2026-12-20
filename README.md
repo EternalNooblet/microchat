@@ -24,6 +24,9 @@ Linux:
 cp target/debug/libmicrochat_echo_chat.so plugins/
 cp target/debug/libmicrochat_assistant_chat.so plugins/
 cp target/debug/libmicrochat_microtui.so plugins/
+cp target/debug/libmicrochat_microproviders.so plugins/
+cp target/debug/libmicrochat_provider_opencode_go.so plugins/
+cp target/debug/libmicrochat_provider_commandcode_goat.so plugins/
 cargo run -p microchat-host --bin microchat
 ```
 
@@ -33,6 +36,9 @@ Windows:
 copy target\debug\microchat_echo_chat.dll plugins\
 copy target\debug\microchat_assistant_chat.dll plugins\
 copy target\debug\microchat_microtui.dll plugins\
+copy target\debug\microchat_microproviders.dll plugins\
+copy target\debug\microchat_provider_opencode_go.dll plugins\
+copy target\debug\microchat_provider_commandcode_goat.dll plugins\
 cargo run -p microchat-host --bin microchat
 ```
 
@@ -60,6 +66,21 @@ Pushes without a releasable commit publish nothing. Otherwise CI bumps the share
 - `echo-chat` — replies with `echo: <message>`.
 - `assistant-chat` — calls the host model capability (built-in stub returns `[model:local] <message>`).
 - `microtui` — full-screen terminal UI for the prompt, consent, plugin management, logs, chat, and completion.
+- `microproviders` — common LLM provider host. It provides `chat.message`, imports approved provider plugins through the host-mediated provider broker, handles API keys, HTTPS, retries, conversation history, provider/model selection, and routes chat.
+- `provider-opencode-go` — OpenCode Go provider specifics (OpenCode inference chat completions and session header).
+- `provider-commandcode-goat` — CommandCode GOAT provider specifics (CommandCode Provider API chat completions and session header).
+
+## LLM providers
+
+Approve `microchat.microproviders` and any provider plugins you want. Individual provider plugins provide `llm.provider` and request no host permissions; they only work through the approved and enabled `microproviders` plugin. API keys are set through the TUI/CLI prompt and stored in `<data-dir>/secrets`:
+
+- `/key opencode-go` then enter your OpenCode Console API key (`oc_sk_...`).
+- `/key commandcode-goat` then enter your CommandCode API key.
+- `/keys` lists configured key names without values.
+- `/providers` lists active providers and whether their key is set.
+- `/provider <id>` selects a provider; `/model <id>` overrides its default model. Defaults are `opencode-go` → `deepseek-v4.1-flash` and `commandcode-goat` → `deepseek/deepseek-v4.1-flash`.
+
+Without `microproviders` enabled, provider plugins remain inert. Disabling or deleting a provider plugin removes it from the provider list immediately.
 
 ## Workspace
 

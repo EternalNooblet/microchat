@@ -53,6 +53,7 @@ A plugin declares the capabilities it provides:
 
 - `CAP_CHAT_MESSAGE` (`chat.message`, method `METHOD_CHAT_SEND`) — receives chat input in `ctx.input` and returns a reply as bytes.
 - `CAP_UI_SHELL` (`ui.shell`, method `METHOD_UI_TICK`) — renders a full-screen terminal UI driven by the host.
+- `CAP_LLM_PROVIDER` (`llm.provider`) — marks a pure provider plugin that is invoked by `microproviders` through the host-mediated provider broker (methods `METHOD_PROVIDER_INFO`, `METHOD_PROVIDER_BUILD_REQUEST`, and `METHOD_PROVIDER_PARSE_RESPONSE`). Provider plugins normally request no host permissions and are inert without an enabled `microproviders` plugin; they receive normalized JSON payloads defined in `microchat-api` and never receive raw API keys.
 
 UI plugins receive an encoded `UiSnapshot` on every tick and return an encoded `UiAction` (`Tick`, `Submit`, or `Quit`). Use `decode_ui_snapshot` / `encode_ui_action` from the SDK. The host still performs all commands, consent decisions, and plugin management, so UI plugins need no host permissions for those.
 
@@ -68,8 +69,15 @@ A plugin must declare host permissions in `requested` before using the matching 
 | `PERM_TERMINAL` | `HOST_CAP_TERMINAL` | Run terminal commands |
 | `PERM_SECRETS` | `HOST_CAP_SECRETS` | Read secrets |
 | `PERM_STORAGE` | `HOST_CAP_STORAGE` | Persistent key/value storage |
+| `PERM_PROVIDERS` | `HOST_CAP_PROVIDER` | List/call active `llm.provider` plugins through the host broker |
 
 The host enforces these on every call and shows them to the user on the consent card. Encode payloads with `encode_parts` and decode results with `decode_parts`. `ctx.host.call_blocking(ctx.invocation_id, HOST_CAP_MODEL, &payload)` handles polling and cancellation; lower-level `call_start` / `call_poll` / `call_cancel` calls are also available. `host.log(level, message)` writes to the host log.
+
+The HTTP capability supports both `http://` and `https://`. The legacy forms `[method, url]` and `[method, url, body]` return the raw body on 2xx. The structured form `[method, url, headers, body]` (headers are newline-separated `Name: value` lines) returns `[status, headers, body]` for every response, including non-2xx errors, so provider plugins can extract native error envelopes.
+
+`microproviders` is the sole chat-facing provider plugin (`chat.message`). It requests `PERM_HTTP`, `PERM_SECRETS`, and `PERM_PROVIDERS`. Provider plugins provide `CAP_LLM_PROVIDER` and use the shared provider protocol in `microchat-api`: `info` returns a manifest (id, display name, secret key name, default model), `build_request` turns normalized messages/model/conversation id into an HTTP request with a `{{api_key}}` placeholder in header values or URL, and `parse_response` turns the structured HTTP result into normalized content or an error. The common layer substitutes the stored secret, sets a `microchat/<version> (provider <id>)` User-Agent, performs retries/transport, and keeps per-session conversation history and stable session IDs. The host broker exposes `[list]` and `[call, identity, method, payload]` through `HOST_CAP_PROVIDER` only to plugins declaring `PERM_PROVIDERS`, and only reaches active plugins declaring `CAP_LLM_PROVIDER`.
+
+Provider API keys are entered with `/key <name>` (hidden input in the TUI/interactive CLI) into `<data-dir>/secrets`; `/keys` lists configured key names without values. `/providers`, `/provider <id>`, and `/model <id>` send control payloads to chat plugins via `METHOD_CHAT_CONTROL`, which `microproviders` handles.
 
 ## Loading and consent
 

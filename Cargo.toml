@@ -7,6 +7,9 @@ members = [
     "plugins/echo-chat",
     "plugins/assistant-chat",
     "plugins/microtui",
+    "plugins/microproviders",
+    "plugins/provider-opencode-go",
+    "plugins/provider-commandcode-goat",
     "fixtures/fixture-echo-v1",
     "fixtures/fixture-echo-v2",
     "fixtures/fixture-panic-invoke",
@@ -15,6 +18,7 @@ members = [
     "fixtures/fixture-context",
     "fixtures/fixture-no-metadata",
     "fixtures/fixture-permission-denied",
+    "fixtures/fixture-provider-denied",
 ]
 
 [workspace.package]

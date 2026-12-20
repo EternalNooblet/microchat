@@ -2,8 +2,8 @@
 //! hot load/update, draining, disable/delete, and capability routing.
 
 use microchat_api::{
-    parse_metadata, ABI_VERSION, CAP_CHAT_MESSAGE, METHOD_CHAT_SEND, Message, PluginMetadata, Role,
-    Session,
+    parse_metadata, ABI_VERSION, CAP_CHAT_MESSAGE, CAP_LLM_PROVIDER, METHOD_CHAT_SEND, Message,
+    PluginMetadata, Role, Session,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -14,6 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::instance::{InstanceInfo, InvokeError, LogEntry, PluginInstance};
+use crate::provider_broker::ProviderRegistry;
 use crate::runtime::{DefaultHostRuntime, HostRuntime};
 use crate::sha256::sha256_hex;
 use crate::state::{Decision, PersistedState};
@@ -222,6 +223,7 @@ pub struct Manager {
     stability_attempts: u32,
     max_plugin_bytes: u64,
     runtime: Arc<dyn HostRuntime>,
+    provider_broker: Arc<ProviderRegistry>,
     logs: Arc<Mutex<Vec<LogEntry>>>,
     op_lock: Mutex<()>,
     inner: Mutex<Inner>,
@@ -254,6 +256,7 @@ impl Manager {
             stability_attempts: config.stability_attempts,
             max_plugin_bytes: config.max_plugin_bytes,
             runtime,
+            provider_broker: Arc::new(ProviderRegistry::new()),
             logs: Arc::new(Mutex::new(Vec::new())),
             op_lock: Mutex::new(()),
             inner: Mutex::new(Inner {
@@ -577,6 +580,15 @@ impl Manager {
         out
     }
 
+    fn refresh_provider_registry(&self, inner: &Inner) {
+        let providers: Vec<&Arc<PluginInstance>> = inner
+            .active
+            .values()
+            .filter(|instance| instance.info.provided & CAP_LLM_PROVIDER != 0)
+            .collect();
+        self.provider_broker.update(providers);
+    }
+
     fn install_candidate(&self, record: &FileRecord) -> Result<(), String> {
         let info = InstanceInfo {
             identity: record.metadata.name.clone(),
@@ -601,6 +613,7 @@ impl Manager {
             &record.snapshot,
             &self.images_dir,
             self.runtime.clone(),
+            self.provider_broker.clone(),
             self.data_dir.clone(),
             self.logs.clone(),
         ) {
@@ -619,7 +632,9 @@ impl Manager {
                 return Ok(());
             }
             inner.load_errors.remove(&record.hash);
-            inner.active.insert(info.identity.clone(), new_instance)
+            let replaced = inner.active.insert(info.identity.clone(), new_instance);
+            self.refresh_provider_registry(&inner);
+            replaced
         };
         if let Some(old) = replaced {
             if old.info.hash != record.hash {
@@ -841,7 +856,11 @@ impl Manager {
                     return Err(e);
                 }
             }
-            inner.active.remove(identity)
+            let removed = inner.active.remove(identity);
+            if removed.is_some() {
+                self.refresh_provider_registry(&inner);
+            }
+            removed
         };
         if let Some(old) = old {
             old.cancel_and_drain();
@@ -881,6 +900,9 @@ impl Manager {
                 }
             }
             let old = inner.active.remove(identity);
+            if old.is_some() {
+                self.refresh_provider_registry(&inner);
+            }
             (old, target)
         };
         if let Some(old) = old {
@@ -1082,7 +1104,9 @@ impl Drop for Manager {
     fn drop(&mut self) {
         let active: Vec<Arc<PluginInstance>> = {
             let mut inner = lock_unpoisoned(&self.inner);
-            std::mem::take(&mut inner.active).into_values().collect()
+            let active = std::mem::take(&mut inner.active).into_values().collect();
+            self.provider_broker.clear();
+            active
         };
         for inst in active {
             inst.cancel_and_drain();

@@ -5,7 +5,9 @@
 
 use std::fmt;
 
+mod provider;
 mod ui;
+pub use provider::*;
 pub use ui::*;
 
 pub const ABI_VERSION: u32 = 1;
@@ -24,7 +26,10 @@ pub const CAP_CHAT_MESSAGE: u64 = 1 << 0;
 /// A host-driven full-screen UI shell. The host sends UI state snapshots and
 /// executes actions returned by the plugin.
 pub const CAP_UI_SHELL: u64 = 1 << 1;
-pub const PROVIDED_CAPABILITIES_ALL: u64 = CAP_CHAT_MESSAGE | CAP_UI_SHELL;
+/// An LLM provider plugin invoked by the `microproviders` host through the
+/// host-mediated provider broker.
+pub const CAP_LLM_PROVIDER: u64 = 1 << 2;
+pub const PROVIDED_CAPABILITIES_ALL: u64 = CAP_CHAT_MESSAGE | CAP_UI_SHELL | CAP_LLM_PROVIDER;
 
 /// Host runtime permissions a plugin can request. The host enforces these at
 /// every host call; a plugin never receives access it did not declare.
@@ -34,8 +39,15 @@ pub const PERM_FILESYSTEM: u64 = 1 << 2;
 pub const PERM_TERMINAL: u64 = 1 << 3;
 pub const PERM_SECRETS: u64 = 1 << 4;
 pub const PERM_STORAGE: u64 = 1 << 5;
-pub const REQUESTED_PERMISSIONS_ALL: u64 =
-    PERM_MODEL | PERM_HTTP | PERM_FILESYSTEM | PERM_TERMINAL | PERM_SECRETS | PERM_STORAGE;
+/// List and call active `llm.provider` plugins through the host broker.
+pub const PERM_PROVIDERS: u64 = 1 << 6;
+pub const REQUESTED_PERMISSIONS_ALL: u64 = PERM_MODEL
+    | PERM_HTTP
+    | PERM_FILESYSTEM
+    | PERM_TERMINAL
+    | PERM_SECRETS
+    | PERM_STORAGE
+    | PERM_PROVIDERS;
 
 /// Host capability codes used with the async host call handle API.
 pub const HOST_CAP_MODEL: u32 = 1;
@@ -44,16 +56,25 @@ pub const HOST_CAP_FILESYSTEM: u32 = 3;
 pub const HOST_CAP_TERMINAL: u32 = 4;
 pub const HOST_CAP_SECRETS: u32 = 5;
 pub const HOST_CAP_STORAGE: u32 = 6;
+pub const HOST_CAP_PROVIDER: u32 = 7;
 
 /// Capability methods.
 pub const METHOD_CHAT_SEND: u32 = 1;
+/// Host-initiated provider control commands (`/providers`, `/provider`,
+/// `/model`) routed to chat plugins; unsupported plugins ignore them.
+pub const METHOD_CHAT_CONTROL: u32 = 2;
 pub const METHOD_UI_TICK: u32 = 1;
+/// Provider plugin methods.
+pub const METHOD_PROVIDER_INFO: u32 = 1;
+pub const METHOD_PROVIDER_BUILD_REQUEST: u32 = 2;
+pub const METHOD_PROVIDER_PARSE_RESPONSE: u32 = 3;
 
 /// Human-readable names shown in consent menus.
 pub fn capability_name(bit: u64) -> &'static str {
     match bit {
         CAP_CHAT_MESSAGE => "chat.message",
         CAP_UI_SHELL => "ui.shell",
+        CAP_LLM_PROVIDER => "llm.provider",
         _ => "unknown",
     }
 }
@@ -66,6 +87,7 @@ pub fn permission_name(bit: u64) -> &'static str {
         PERM_TERMINAL => "terminal.exec",
         PERM_SECRETS => "secrets.read",
         PERM_STORAGE => "storage.kv",
+        PERM_PROVIDERS => "providers.call",
         _ => "unknown",
     }
 }
@@ -78,6 +100,7 @@ pub fn host_capability_name(code: u32) -> &'static str {
         HOST_CAP_TERMINAL => "terminal.exec",
         HOST_CAP_SECRETS => "secrets.read",
         HOST_CAP_STORAGE => "storage.kv",
+        HOST_CAP_PROVIDER => "providers.call",
         _ => "unknown",
     }
 }
@@ -90,6 +113,7 @@ pub fn required_permission_for_host_cap(code: u32) -> Option<u64> {
         HOST_CAP_TERMINAL => Some(PERM_TERMINAL),
         HOST_CAP_SECRETS => Some(PERM_SECRETS),
         HOST_CAP_STORAGE => Some(PERM_STORAGE),
+        HOST_CAP_PROVIDER => Some(PERM_PROVIDERS),
         _ => None,
     }
 }

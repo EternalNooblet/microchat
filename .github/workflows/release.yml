@@ -83,6 +83,9 @@ jobs:
           cp target/release/libmicrochat_echo_chat.so "dist/${name}/"
           cp target/release/libmicrochat_assistant_chat.so "dist/${name}/"
           cp target/release/libmicrochat_microtui.so "dist/${name}/"
+          cp target/release/libmicrochat_microproviders.so "dist/${name}/"
+          cp target/release/libmicrochat_provider_opencode_go.so "dist/${name}/"
+          cp target/release/libmicrochat_provider_commandcode_goat.so "dist/${name}/"
           cp README.md LICENSE "dist/${name}/"
           tar -czf "dist/${name}.tar.gz" -C dist "${name}"
 
@@ -97,6 +100,9 @@ jobs:
           cp target/release/microchat_echo_chat.dll "dist/${name}/"
           cp target/release/microchat_assistant_chat.dll "dist/${name}/"
           cp target/release/microchat_microtui.dll "dist/${name}/"
+          cp target/release/microchat_microproviders.dll "dist/${name}/"
+          cp target/release/microchat_provider_opencode_go.dll "dist/${name}/"
+          cp target/release/microchat_provider_commandcode_goat.dll "dist/${name}/"
           cp README.md LICENSE "dist/${name}/"
           cd dist && 7z a "${name}.zip" "${name}"
 

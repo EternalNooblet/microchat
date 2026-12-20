@@ -1,0 +1,11 @@
+[package]
+name = "microchat-plugin-microproviders"
+version.workspace = true
+edition = "2021"
+
+[lib]
+name = "microchat_microproviders"
+crate-type = ["cdylib"]
+
+[dependencies]
+microchat-sdk = { path = "../../crates/microchat-sdk" }

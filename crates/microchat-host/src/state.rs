@@ -141,9 +141,117 @@ impl PersistedState {
     }
 }
 
+pub fn secret_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("secrets")
+}
+
+pub fn valid_secret_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key.eq_ignore_ascii_case("null")
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+pub fn read_secret_keys(data_dir: &Path) -> io::Result<Vec<String>> {
+    let text = match fs::read_to_string(secret_path(data_dir)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut keys = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, _)) = line.split_once('=') {
+            let key = key.trim();
+            if !key.is_empty() && !keys.iter().any(|existing| existing == key) {
+                keys.push(key.to_string());
+            }
+        }
+    }
+    keys.sort();
+    Ok(keys)
+}
+
+pub fn write_secret(data_dir: &Path, key: &str, value: &str) -> io::Result<()> {
+    if !valid_secret_key(key) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid secret key",
+        ));
+    }
+    let value = value.trim();
+    if value.is_empty() || value.bytes().any(|b| b.is_ascii_control()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid secret value",
+        ));
+    }
+    fs::create_dir_all(data_dir)?;
+    let path = secret_path(data_dir);
+    let existing = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut out = String::new();
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            if !line.is_empty() {
+                out.push_str(line);
+                out.push('\n');
+            }
+            continue;
+        }
+        if let Some((existing_key, _)) = trimmed.split_once('=') {
+            if existing_key.trim() == key {
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(&format!("{key} = {value}\n"));
+    let tmp = data_dir.join(format!("secrets.{}.tmp", std::process::id()));
+    fs::write(&tmp, out.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    match fs::rename(&tmp, &path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secrets_write_preserves_other_entries_and_lists_keys_only() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+        let dir = root.join(format!("secrets-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_secret(&dir, "opencode-go", "synthetic-one").unwrap();
+        write_secret(&dir, "commandcode-goat", "synthetic-two").unwrap();
+        write_secret(&dir, "opencode-go", "synthetic-three").unwrap();
+        let keys = read_secret_keys(&dir).unwrap();
+        assert_eq!(keys, vec!["commandcode-goat".to_string(), "opencode-go".into()]);
+        let text = fs::read_to_string(secret_path(&dir)).unwrap();
+        assert_eq!(text.matches("opencode-go").count(), 1);
+        assert!(!text.contains("synthetic-one"));
+        assert!(text.contains("synthetic-three"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn round_trip() {
