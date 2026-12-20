@@ -136,7 +136,7 @@ impl LineEditor {
         out.push_str(prompt);
         out.push_str(&shown);
         for line in &extras {
-            out.push('\n');
+            out.push_str("\r\n");
             out.push_str(line);
         }
         let count = extras.len();
@@ -201,6 +201,27 @@ fn print_entries(entries: &[UiTranscriptEntry]) {
     }
 }
 
+fn print_lines_crlf(lines: &[String]) {
+    let mut out = String::new();
+    for line in lines {
+        for part in line.split('\n') {
+            out.push_str(part);
+            out.push_str("\r\n");
+        }
+    }
+    print!("{out}");
+    let _ = io::stdout().flush();
+}
+
+fn print_consent_card_interactive(file: &PluginFileView) {
+    print_lines_crlf(&consent_card_lines(file));
+}
+
+fn print_entries_interactive(entries: &[UiTranscriptEntry]) {
+    let lines: Vec<String> = entries.iter().map(|entry| entry.text.clone()).collect();
+    print_lines_crlf(&lines);
+}
+
 fn prompt_for(shell: &ShellSession) -> (String, bool, bool) {
     if let Some(prompt) = shell.secret_prompt() {
         (
@@ -262,10 +283,10 @@ fn handle_cli_fs_event(
     let after = card_key(shell);
     if !response.messages.is_empty() || before != after {
         editor.clear_block();
-        print_entries(&response.messages);
+        print_entries_interactive(&response.messages);
         if before != after {
             if let Some(card) = shell.current_consent() {
-                print_consent_card(card);
+                print_consent_card_interactive(card);
                 editor.reset_for_prompt_change();
             }
         }
@@ -283,13 +304,11 @@ fn run_interactive_cli(
 ) -> CliOutcome {
     let mut editor = LineEditor::new();
     if !*printed_startup {
-        for line in startup_lines(manager) {
-            println!("{line}");
-        }
+        print_lines_crlf(&startup_lines(manager));
         *printed_startup = true;
     }
     if let Some(card) = shell.current_consent() {
-        print_consent_card(card);
+        print_consent_card_interactive(card);
     }
 
     let (fs_tx, fs_rx) = mpsc::channel::<FsEvent>();
@@ -408,7 +427,7 @@ fn run_interactive_cli(
                 let before = card_key(shell);
                 let before_secret = shell.secret_prompt().map(|prompt| prompt.key.clone());
                 let response = shell.submit_line(&line);
-                print_entries(&response.messages);
+                print_entries_interactive(&response.messages);
                 if response.exit {
                     break 'main;
                 }
@@ -416,7 +435,7 @@ fn run_interactive_cli(
                 let after_secret = shell.secret_prompt().map(|prompt| prompt.key.clone());
                 if before != after {
                     if let Some(card) = shell.current_consent() {
-                        print_consent_card(card);
+                        print_consent_card_interactive(card);
                         editor.reset_for_prompt_change();
                     }
                 }
@@ -450,7 +469,8 @@ fn run_interactive_cli(
     }
 
     if outcome == CliOutcome::Finished {
-        println!();
+        print!("\r\n");
+        let _ = io::stdout().flush();
     }
     outcome
 }
