@@ -602,7 +602,6 @@ impl App {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::DarkGray))
-            .title(" Chat & Output ")
             .title_style(
                 Style::default()
                     .fg(Color::Cyan)
