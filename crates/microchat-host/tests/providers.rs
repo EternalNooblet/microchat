@@ -552,6 +552,87 @@ fn missing_key_is_reported_and_control_fallback_without_microproviders() {
 }
 
 #[test]
+fn keys_command_lists_provider_keys_and_opens_picker() {
+    let env = TestEnv::new("key-picker");
+    let mock = MockRuntime::default();
+    env.install("microchat_provider_opencode_go", "provider-opencode-go");
+    env.install("microchat_provider_commandcode_goat", "provider-commandcode-goat");
+    let manager = env.manager(Arc::new(mock));
+    manager.scan().unwrap();
+    accept(&manager, "microchat.providers.opencode-go");
+    accept(&manager, "microchat.providers.commandcode-goat");
+    let mut shell = ShellSession::new(manager.clone());
+
+    let response = shell.submit_line("/keys");
+    let text = response
+        .messages
+        .iter()
+        .map(|entry| entry.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("opencode-go"));
+    assert!(text.contains("OpenCode Go"));
+    assert!(text.contains("missing"));
+    assert!(text.contains("commandcode-goat"));
+    assert!(text.contains("CommandCode GOAT"));
+    let snapshot = shell.ui_snapshot();
+    assert!(snapshot.key_picker_open);
+    assert_eq!(snapshot.provider_keys.len(), 2);
+    assert!(snapshot.provider_keys.iter().all(|key| !key.configured));
+
+    // Selecting a choice submits `/key <name>`, which opens hidden input.
+    let chosen = snapshot
+        .provider_keys
+        .iter()
+        .find(|key| key.key == "opencode-go")
+        .unwrap();
+    let response = shell.submit_line(&format!("/key {}", chosen.key));
+    assert!(response.messages[0].text.contains("input hidden"));
+    assert!(!shell.key_picker_open());
+    let response = shell.submit_line("synthetic-opencode-key");
+    assert_eq!(response.messages[0].text, "Saved API key for opencode-go.");
+
+    let snapshot = shell.ui_snapshot();
+    let opencode = snapshot
+        .provider_keys
+        .iter()
+        .find(|key| key.key == "opencode-go")
+        .unwrap();
+    assert!(opencode.configured);
+    let commandcode = snapshot
+        .provider_keys
+        .iter()
+        .find(|key| key.key == "commandcode-goat")
+        .unwrap();
+    assert!(!commandcode.configured);
+
+    // A provider id resolves to its secret key name.
+    let response = shell.submit_line("/key commandcode-goat");
+    assert!(response.messages[0].text.contains("commandcode-goat"));
+    let response = shell.submit_line("");
+    assert!(response.messages[0].text.contains("Cancelled"));
+
+    // Stored keys that are not tied to an active provider remain visible and
+    // can be changed; key values are never printed.
+    let response = shell.submit_line("/key custom-key");
+    assert!(response.messages[0].text.contains("input hidden"));
+    let response = shell.submit_line("synthetic-custom-value");
+    assert!(response.messages[0].text.contains("Saved API key for custom-key."));
+    let response = shell.submit_line("/keys");
+    let text = response
+        .messages
+        .iter()
+        .map(|entry| entry.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("custom-key"));
+    assert!(text.contains("set"));
+    assert!(!text.contains("synthetic-opencode-key"));
+    assert!(!text.contains("synthetic-custom-value"));
+    let _ = env;
+}
+
+#[test]
 fn provider_broker_denies_plugins_without_the_permission() {
     let env = TestEnv::new("denied");
     let mock = MockRuntime::default();

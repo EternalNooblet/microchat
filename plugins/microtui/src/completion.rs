@@ -1,12 +1,13 @@
 //! Slash-command and file-path completion for the microtui prompt.
 
-use microchat_sdk::UiCommandInfo;
+use microchat_sdk::{UiCommandInfo, UiProviderKeyInfo};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompletionKind {
     Command,
+    ProviderKey,
     Directory,
     File,
 }
@@ -291,23 +292,73 @@ fn path_completions(
     matches.into_iter().map(|(_, candidate)| candidate).collect()
 }
 
+fn provider_key_completions(
+    prefix: &str,
+    provider_keys: &[UiProviderKeyInfo],
+) -> Vec<CompletionCandidate> {
+    let mut candidates: Vec<_> = provider_keys
+        .iter()
+        .filter(|info| info.key.starts_with(prefix))
+        .map(|info| {
+            let display_name = info.display_name.trim();
+            let label = if display_name.is_empty() {
+                "stored key"
+            } else {
+                display_name
+            };
+            let status = if info.configured {
+                "key set"
+            } else {
+                "key missing"
+            };
+            CompletionCandidate {
+                replacement: info.key.clone(),
+                display: info.key.clone(),
+                description: format!("{label} — {status}"),
+                kind: CompletionKind::ProviderKey,
+            }
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.display.cmp(&b.display));
+    candidates
+}
+
 pub fn compute_completions(
     input: &str,
     cursor: usize,
     commands: &[UiCommandInfo],
+    provider_keys: &[UiProviderKeyInfo],
     cwd: &Path,
 ) -> CompletionResult {
     let chars: Vec<char> = input.chars().collect();
     let cursor = cursor.min(chars.len());
     let (start, end, span) = token_range_at_cursor(&chars, cursor);
+    let spans = scan_tokens(&chars);
 
     let is_command_token = in_first_token(input, &span, cursor);
+    let key_command = spans
+        .first()
+        .is_some_and(|first| first.start == 0 && first.raw == "/key");
     let candidates = if is_command_token {
         let prefix = span
             .as_ref()
             .map(|span| span.raw.as_str())
             .unwrap_or("");
         command_completions(prefix, commands)
+    } else if key_command {
+        let argument = spans.get(1);
+        let prefix = match argument {
+            Some(arg) if span.as_ref().is_some_and(|s| s.start == arg.start) => {
+                Some(token_plain(&arg.raw))
+            }
+            Some(arg) if cursor < arg.start => Some(String::new()),
+            None if cursor > spans[0].end => Some(String::new()),
+            _ => None,
+        };
+        match prefix {
+            Some(prefix) => provider_key_completions(&prefix, provider_keys),
+            None => Vec::new(),
+        }
     } else {
         let raw = span.as_ref().map(|span| span.raw.as_str()).unwrap_or("");
         path_completions(raw, cwd)
@@ -366,7 +417,7 @@ pub fn apply_replacement(
 
 pub fn completion_suffix(kind: CompletionKind) -> &'static str {
     match kind {
-        CompletionKind::File => " ",
+        CompletionKind::File | CompletionKind::ProviderKey => " ",
         CompletionKind::Directory | CompletionKind::Command => "",
     }
 }
@@ -419,17 +470,40 @@ mod tests {
         ]
     }
 
+    fn provider_keys() -> Vec<UiProviderKeyInfo> {
+        vec![
+            UiProviderKeyInfo {
+                key: "anthropic".into(),
+                provider_id: "anthropic".into(),
+                display_name: "Anthropic".into(),
+                configured: true,
+            },
+            UiProviderKeyInfo {
+                key: "opencode-go".into(),
+                provider_id: "opencode-go".into(),
+                display_name: "OpenCode Go".into(),
+                configured: true,
+            },
+            UiProviderKeyInfo {
+                key: "openrouter".into(),
+                provider_id: "openrouter".into(),
+                display_name: String::new(),
+                configured: false,
+            },
+        ]
+    }
+
     #[test]
     fn completes_slash_commands_in_first_token() {
         let cwd = test_cwd("commands");
-        let result = compute_completions("/pl", 3, &commands(), &cwd);
+        let result = compute_completions("/pl", 3, &commands(), &provider_keys(), &cwd);
         assert_eq!(result.token_start, 0);
         assert_eq!(result.token_end, 3);
         assert_eq!(result.candidates.len(), 1);
         assert_eq!(result.candidates[0].replacement, "/plugins");
         assert_eq!(result.candidates[0].kind, CompletionKind::Command);
 
-        let result = compute_completions("/d", 2, &commands(), &cwd);
+        let result = compute_completions("/d", 2, &commands(), &provider_keys(), &cwd);
         let names: Vec<_> = result
             .candidates
             .iter()
@@ -437,15 +511,56 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["/deny", "/disable"]);
 
-        let result = compute_completions("/plugins ", 9, &commands(), &cwd);
+        let result = compute_completions("/plugins ", 9, &commands(), &provider_keys(), &cwd);
         assert!(result.candidates.iter().all(|c| c.kind != CompletionKind::Command));
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn completes_provider_keys_for_key_command_argument() {
+        let cwd = test_cwd("provider-keys");
+        let keys = provider_keys();
+
+        let result = compute_completions("/key ", 5, &commands(), &keys, &cwd);
+        assert_eq!(result.token_start, 5);
+        assert_eq!(result.token_end, 5);
+        let names: Vec<_> = result
+            .candidates
+            .iter()
+            .map(|c| c.display.as_str())
+            .collect();
+        assert_eq!(names, vec!["anthropic", "opencode-go", "openrouter"]);
+        assert!(result
+            .candidates
+            .iter()
+            .all(|c| c.kind == CompletionKind::ProviderKey));
+        assert_eq!(result.candidates[1].description, "OpenCode Go — key set");
+        assert_eq!(result.candidates[2].description, "stored key — key missing");
+
+        let result = compute_completions("/key op", 7, &commands(), &keys, &cwd);
+        assert_eq!(result.token_start, 5);
+        assert_eq!(result.token_end, 7);
+        let names: Vec<_> = result
+            .candidates
+            .iter()
+            .map(|c| c.display.as_str())
+            .collect();
+        assert_eq!(names, vec!["opencode-go", "openrouter"]);
+        assert!(result
+            .candidates
+            .iter()
+            .all(|c| c.kind == CompletionKind::ProviderKey));
+        assert_eq!(result.candidates[0].replacement, "opencode-go");
+
+        let result = compute_completions("/key z", 7, &commands(), &keys, &cwd);
+        assert!(result.candidates.is_empty());
         let _ = fs::remove_dir_all(&cwd);
     }
 
     #[test]
     fn completes_paths_directories_and_skips_hidden_files() {
         let cwd = test_cwd("paths");
-        let result = compute_completions("al", 2, &commands(), &cwd);
+        let result = compute_completions("al", 2, &commands(), &provider_keys(), &cwd);
         let names: Vec<_> = result
             .candidates
             .iter()
@@ -456,15 +571,15 @@ mod tests {
         assert_eq!(result.candidates[1].kind, CompletionKind::Directory);
         assert_eq!(result.candidates[1].replacement, "alpine/");
 
-        let result = compute_completions(".h", 2, &commands(), &cwd);
+        let result = compute_completions(".h", 2, &commands(), &provider_keys(), &cwd);
         assert_eq!(result.candidates.len(), 1);
         assert_eq!(result.candidates[0].replacement, ".hidden");
 
-        let result = compute_completions("alps/", 5, &commands(), &cwd);
+        let result = compute_completions("alps/", 5, &commands(), &provider_keys(), &cwd);
         assert_eq!(result.candidates.len(), 1);
         assert_eq!(result.candidates[0].replacement, "alps/peak.txt");
 
-        let result = compute_completions("missing", 7, &commands(), &cwd);
+        let result = compute_completions("missing", 7, &commands(), &provider_keys(), &cwd);
         assert!(result.candidates.is_empty());
         let _ = fs::remove_dir_all(&cwd);
     }
@@ -473,7 +588,7 @@ mod tests {
     fn completes_later_path_tokens_and_respects_cursor() {
         let cwd = test_cwd("cursor");
         let input = "read alpha.txt now";
-        let result = compute_completions(input, 9, &commands(), &cwd);
+        let result = compute_completions(input, 9, &commands(), &provider_keys(), &cwd);
         assert_eq!(result.token_start, 5);
         assert_eq!(result.token_end, 14);
         assert_eq!(result.candidates.len(), 1);
@@ -494,7 +609,7 @@ mod tests {
     #[test]
     fn escapes_spaces_in_path_tokens() {
         let cwd = test_cwd("spaces");
-        let result = compute_completions("my\\ f", 5, &commands(), &cwd);
+        let result = compute_completions("my\\ f", 5, &commands(), &provider_keys(), &cwd);
         let joined = longest_common_prefix(&result.candidates);
         assert_eq!(joined, "my\\ file.txt");
         assert_eq!(result.candidates[0].display, "my file.txt");
@@ -521,5 +636,6 @@ mod tests {
         assert_eq!(longest_common_prefix(&candidates), "alp");
         assert_eq!(completion_suffix(CompletionKind::File), " ");
         assert_eq!(completion_suffix(CompletionKind::Directory), "");
+        assert_eq!(completion_suffix(CompletionKind::ProviderKey), " ");
     }
 }

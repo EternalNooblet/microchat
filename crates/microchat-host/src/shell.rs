@@ -5,8 +5,9 @@
 
 use microchat_api::{
     format_bits, UiActivePluginInfo, UiCommandInfo, UiConsentCard, UiDecision, UiFileInfo,
-    UiInvalidFileInfo, UiLogInfo, UiSecretPrompt, UiSnapshot, UiTranscriptEntry, UiTranscriptKind,
-    CAP_CHAT_MESSAGE, CAP_UI_SHELL, METHOD_CHAT_CONTROL, STATUS_UNSUPPORTED,
+    UiInvalidFileInfo, UiLogInfo, UiProviderKeyInfo, UiSecretPrompt, UiSnapshot,
+    UiTranscriptEntry, UiTranscriptKind, CAP_CHAT_MESSAGE, CAP_UI_SHELL, METHOD_CHAT_CONTROL,
+    STATUS_UNSUPPORTED,
 };
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -105,6 +106,38 @@ pub const COMMANDS: &[CommandSpec] = &[
 pub struct ShellResponse {
     pub messages: Vec<UiTranscriptEntry>,
     pub exit: bool,
+}
+
+fn key_catalog(manager: &Manager) -> Vec<UiProviderKeyInfo> {
+    let stored: BTreeSet<String> = read_secret_keys(manager.data_dir())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let mut entries = Vec::new();
+    let mut seen = BTreeSet::new();
+    for provider in manager.provider_keys() {
+        if !seen.insert(provider.secret_key.clone()) {
+            continue;
+        }
+        entries.push(UiProviderKeyInfo {
+            configured: stored.contains(&provider.secret_key),
+            key: provider.secret_key,
+            provider_id: provider.provider_id,
+            display_name: provider.display_name,
+        });
+    }
+    for key in stored {
+        if seen.insert(key.clone()) {
+            entries.push(UiProviderKeyInfo {
+                key,
+                provider_id: String::new(),
+                display_name: String::new(),
+                configured: true,
+            });
+        }
+    }
+    entries.sort_by(|a, b| a.key.cmp(&b.key));
+    entries
 }
 
 fn provider_control_lines(manager: &Manager, payload: &str) -> Vec<String> {
@@ -711,12 +744,15 @@ pub struct ShellSession {
     prompted: HashSet<String>,
     current_consent: Option<PluginFileView>,
     secret_prompt: Option<SecretPrompt>,
+    provider_keys: Vec<UiProviderKeyInfo>,
+    key_picker_open: bool,
     transcript: Vec<UiTranscriptEntry>,
 }
 
 impl ShellSession {
     pub fn new(manager: Arc<Manager>) -> Self {
         let session_id = manager.create_session("cli chat");
+        let provider_keys = key_catalog(&manager);
         let mut shell = Self {
             manager,
             session_id,
@@ -724,6 +760,8 @@ impl ShellSession {
             prompted: HashSet::new(),
             current_consent: None,
             secret_prompt: None,
+            provider_keys,
+            key_picker_open: false,
             transcript: Vec::new(),
         };
         let startup = startup_lines(&shell.manager);
@@ -754,6 +792,24 @@ impl ShellSession {
 
     pub fn secret_prompt(&self) -> Option<&SecretPrompt> {
         self.secret_prompt.as_ref()
+    }
+
+    pub fn provider_keys(&self) -> &[UiProviderKeyInfo] {
+        &self.provider_keys
+    }
+
+    pub fn key_picker_open(&self) -> bool {
+        self.key_picker_open && !self.provider_keys.is_empty()
+    }
+
+    pub fn cancel_key_picker(&mut self) -> bool {
+        let was_open = self.key_picker_open;
+        self.key_picker_open = false;
+        was_open
+    }
+
+    fn refresh_provider_keys(&mut self) {
+        self.provider_keys = key_catalog(&self.manager);
     }
 
     pub fn transcript(&self) -> &[UiTranscriptEntry] {
@@ -799,6 +855,7 @@ impl ShellSession {
         );
         let messages = self.record_lines(lines);
         self.activate_next_card();
+        self.refresh_provider_keys();
         ShellResponse::new(messages, false)
     }
 
@@ -818,6 +875,7 @@ impl ShellSession {
                 Ok(()) => {
                     self.secret_prompt = None;
                     self.activate_next_card();
+                    self.refresh_provider_keys();
                     self.record_lines(vec![format!("Saved API key for {}.", prompt.key)])
                 }
                 Err(error) => self.record_lines(vec![format!("key failed: {error}")]),
@@ -831,9 +889,11 @@ impl ShellSession {
             if resolved {
                 self.current_consent = None;
                 self.activate_next_card();
+                self.refresh_provider_keys();
             }
             return ShellResponse::new(messages, false);
         }
+        self.key_picker_open = false;
 
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -883,6 +943,7 @@ impl ShellSession {
         self.transcript
             .push(UiTranscriptEntry::new(UiTranscriptKind::Command, echo));
         let (exit, lines) = self.execute_command(trimmed);
+        self.refresh_provider_keys();
         let messages = self.record_lines(lines);
         if !exit {
             self.activate_next_card();
@@ -980,7 +1041,13 @@ impl ShellSession {
             },
             "/key" => match argument {
                 Some(key) => {
-                    if !valid_secret_key(key) {
+                    let resolved = self
+                        .provider_keys
+                        .iter()
+                        .find(|info| info.key == key || (!info.provider_id.is_empty() && info.provider_id == key))
+                        .map(|info| info.key.clone())
+                        .unwrap_or_else(|| key.to_string());
+                    if !valid_secret_key(&resolved) {
                         (
                             false,
                             vec![
@@ -988,9 +1055,9 @@ impl ShellSession {
                             ],
                         )
                     } else {
-                        let label = format!("API key for {key}");
+                        let label = format!("API key for {resolved}");
                         self.secret_prompt = Some(SecretPrompt {
-                            key: key.to_string(),
+                            key: resolved.clone(),
                             label: label.clone(),
                         });
                         (
@@ -1006,19 +1073,32 @@ impl ShellSession {
                     vec!["Usage: /key <provider key name>".to_string()],
                 ),
             },
-            "/keys" => match read_secret_keys(self.manager.data_dir()) {
-                Ok(keys) if keys.is_empty() => {
-                    (false, vec!["(no API keys configured)".to_string()])
-                }
-                Ok(keys) => {
-                    let mut lines = vec!["Configured API keys:".to_string()];
-                    for key in keys {
-                        lines.push(format!("  {key}"));
+            "/keys" => {
+                self.refresh_provider_keys();
+                if self.provider_keys.is_empty() {
+                    (
+                        false,
+                        vec![
+                            "No provider API keys available. Approve and enable a provider plugin, or use /key <name>."
+                                .to_string(),
+                        ],
+                    )
+                } else {
+                    self.key_picker_open = true;
+                    let mut lines =
+                        vec!["API keys (select one to set or change):".to_string()];
+                    for info in &self.provider_keys {
+                        let label = if info.display_name.is_empty() {
+                            info.key.clone()
+                        } else {
+                            format!("{} ({})", info.key, info.display_name)
+                        };
+                        let status = if info.configured { "set" } else { "missing" };
+                        lines.push(format!("  {label} — {status} — /key {}", info.key));
                     }
                     (false, lines)
                 }
-                Err(error) => (false, vec![format!("keys failed: {error}")]),
-            },
+            }
             "/logs" => (false, logs_lines(&self.manager)),
             "/quit" | "/exit" => (true, Vec::new()),
             _ => (
@@ -1123,6 +1203,8 @@ impl ShellSession {
                 key: prompt.key.clone(),
                 label: prompt.label.clone(),
             }),
+            provider_keys: self.provider_keys.clone(),
+            key_picker_open: self.key_picker_open(),
             transcript,
         }
     }

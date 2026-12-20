@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-pub const UI_PROTOCOL_VERSION: u32 = 2;
+pub const UI_PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiActionKind {
@@ -137,6 +137,14 @@ pub struct UiSecretPrompt {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiProviderKeyInfo {
+    pub key: String,
+    pub provider_id: String,
+    pub display_name: String,
+    pub configured: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiSnapshot {
     pub plugins_dir: String,
     pub data_dir: String,
@@ -148,6 +156,8 @@ pub struct UiSnapshot {
     pub logs: Vec<UiLogInfo>,
     pub consent: Option<UiConsentCard>,
     pub secret_prompt: Option<UiSecretPrompt>,
+    pub provider_keys: Vec<UiProviderKeyInfo>,
+    pub key_picker_open: bool,
     pub transcript: Vec<UiTranscriptEntry>,
 }
 
@@ -327,6 +337,14 @@ pub fn encode_ui_snapshot(snapshot: &UiSnapshot) -> Vec<u8> {
         enc.str(&cmd.description);
     }
 
+    enc.count(snapshot.provider_keys.len());
+    for key in &snapshot.provider_keys {
+        enc.str(&key.key);
+        enc.str(&key.provider_id);
+        enc.str(&key.display_name);
+        enc.bool(key.configured);
+    }
+
     enc.count(snapshot.files.len());
     for file in &snapshot.files {
         enc.str(&file.path);
@@ -384,6 +402,7 @@ pub fn encode_ui_snapshot(snapshot: &UiSnapshot) -> Vec<u8> {
         }
         None => enc.u8(0),
     }
+    enc.bool(snapshot.key_picker_open);
 
     enc.count(snapshot.transcript.len());
     for entry in &snapshot.transcript {
@@ -410,6 +429,17 @@ pub fn decode_ui_snapshot(bytes: &[u8]) -> Result<UiSnapshot, UiDecodeError> {
             name: dec.str()?,
             args: dec.str()?,
             description: dec.str()?,
+        });
+    }
+
+    let provider_key_count = dec.count()?;
+    let mut provider_keys = Vec::with_capacity(provider_key_count);
+    for _ in 0..provider_key_count {
+        provider_keys.push(UiProviderKeyInfo {
+            key: dec.str()?,
+            provider_id: dec.str()?,
+            display_name: dec.str()?,
+            configured: dec.bool()?,
         });
     }
 
@@ -495,6 +525,7 @@ pub fn decode_ui_snapshot(bytes: &[u8]) -> Result<UiSnapshot, UiDecodeError> {
         }),
         _ => return Err(UiDecodeError),
     };
+    let key_picker_open = dec.bool()?;
 
     let transcript_count = dec.count()?;
     let mut transcript = Vec::with_capacity(transcript_count);
@@ -526,6 +557,8 @@ pub fn decode_ui_snapshot(bytes: &[u8]) -> Result<UiSnapshot, UiDecodeError> {
         logs,
         consent,
         secret_prompt,
+        provider_keys,
+        key_picker_open,
         transcript,
     })
 }
@@ -543,6 +576,12 @@ mod tests {
                 name: "/help".into(),
                 args: String::new(),
                 description: "show this help".into(),
+            }],
+            provider_keys: vec![UiProviderKeyInfo {
+                key: "opencode-go".into(),
+                provider_id: "opencode-go".into(),
+                display_name: "OpenCode Go".into(),
+                configured: true,
             }],
             files: vec![UiFileInfo {
                 path: "plugins/libmicrochat_microtui.so".into(),
@@ -584,6 +623,7 @@ mod tests {
                 key: "demo".into(),
                 label: "API key for demo".into(),
             }),
+            key_picker_open: true,
             transcript: vec![
                 UiTranscriptEntry::new(UiTranscriptKind::Info, "hello"),
                 UiTranscriptEntry::new(UiTranscriptKind::ChatPlugin, "echo: hi"),

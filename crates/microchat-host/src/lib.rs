@@ -13,8 +13,8 @@ pub mod state;
 pub use instance::{InstanceInfo, InvokeError, LogEntry, PluginInstance};
 pub use manager::{
     ActivePluginView, ConsentStatus, DeleteOutcome, FsEvent, InvalidPluginFile, Manager,
-    ManagerConfig, ManagerError, ManagerWatcher, PluginFileView, RouteResult, SourceStatus,
-    HOST_ABI_VERSION,
+    ManagerConfig, ManagerError, ManagerWatcher, PluginFileView, ProviderKeyInfo, RouteResult,
+    SourceStatus, HOST_ABI_VERSION,
 };
 pub use provider_broker::{ProviderBroker, ProviderRegistry};
 pub use runtime::{DefaultHostRuntime, HostRuntime, RuntimeError, RuntimeRequest};

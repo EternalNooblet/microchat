@@ -5,7 +5,8 @@ use crate::completion::{
 use crate::input::LineInput;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use microchat_sdk::{
-    UiAction, UiConsentCard, UiDecision, UiSecretPrompt, UiSnapshot, UiTranscriptKind,
+    UiAction, UiConsentCard, UiDecision, UiProviderKeyInfo, UiSecretPrompt, UiSnapshot,
+    UiTranscriptKind,
 };
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -50,6 +51,9 @@ pub struct App {
     transcript_total: usize,
     panels_visible: bool,
     cwd: String,
+    key_picker_selected: usize,
+    key_picker_was_open: bool,
+    key_picker_keys: Vec<UiProviderKeyInfo>,
 }
 
 impl App {
@@ -72,6 +76,9 @@ impl App {
             transcript_total: 0,
             panels_visible: false,
             cwd,
+            key_picker_selected: 0,
+            key_picker_was_open: false,
+            key_picker_keys: Vec::new(),
         }
     }
 
@@ -81,6 +88,7 @@ impl App {
         snapshot: &UiSnapshot,
     ) -> io::Result<UiAction> {
         self.sync_consent(snapshot);
+        self.sync_key_picker(snapshot);
         let deadline = Instant::now() + TICK_INTERVAL;
         let mut dirty = true;
         loop {
@@ -107,7 +115,10 @@ impl App {
                     dirty = true;
                 }
                 Event::Paste(text) => {
-                    if !self.confirm_exit {
+                    let key_picker_active = snapshot.key_picker_open
+                        && snapshot.consent.is_none()
+                        && snapshot.secret_prompt.is_none();
+                    if !self.confirm_exit && !key_picker_active {
                         let cleaned = sanitize_paste(&text);
                         if !cleaned.is_empty() {
                             self.input.insert_str(&cleaned);
@@ -143,10 +154,32 @@ impl App {
         }
     }
 
+    fn sync_key_picker(&mut self, snapshot: &UiSnapshot) {
+        if !snapshot.key_picker_open {
+            self.key_picker_was_open = false;
+            self.key_picker_selected = 0;
+            self.key_picker_keys.clear();
+            return;
+        }
+        let changed =
+            !self.key_picker_was_open || self.key_picker_keys != snapshot.provider_keys;
+        if changed {
+            self.key_picker_selected = 0;
+            self.key_picker_keys = snapshot.provider_keys.clone();
+        }
+        self.key_picker_was_open = true;
+        if self.key_picker_selected >= self.key_picker_keys.len() {
+            self.key_picker_selected = 0;
+        }
+        self.completion = None;
+    }
+
     fn handle_key(&mut self, key: KeyEvent, snapshot: &UiSnapshot) -> Option<UiAction> {
+        self.sync_key_picker(snapshot);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let consent_active = snapshot.consent.is_some() || snapshot.secret_prompt.is_some();
+        let key_picker_active = snapshot.key_picker_open && !consent_active;
 
         if self.confirm_exit {
             match key.code {
@@ -169,6 +202,42 @@ impl App {
                     self.notice = None;
                     return None;
                 }
+            }
+        }
+
+        if key_picker_active {
+            let len = snapshot.provider_keys.len();
+            match key.code {
+                KeyCode::Up => {
+                    if len > 0 {
+                        let current = self.key_picker_selected.min(len - 1);
+                        self.key_picker_selected = (current + len - 1) % len;
+                    }
+                    return None;
+                }
+                KeyCode::Down => {
+                    if len > 0 {
+                        let current = self.key_picker_selected.min(len - 1);
+                        self.key_picker_selected = (current + 1) % len;
+                    }
+                    return None;
+                }
+                KeyCode::Enter => {
+                    if len > 0 {
+                        let selected = self.key_picker_selected.min(len - 1);
+                        let info = &snapshot.provider_keys[selected];
+                        self.completion = None;
+                        self.notice = None;
+                        return Some(UiAction::submit(format!("/key {}", info.key)));
+                    }
+                    return None;
+                }
+                KeyCode::Esc => {
+                    self.completion = None;
+                    self.notice = None;
+                    return Some(UiAction::submit(""));
+                }
+                _ => return None,
             }
         }
 
@@ -435,6 +504,7 @@ impl App {
             &self.input.text(),
             self.input.cursor,
             &snapshot.commands,
+            &snapshot.provider_keys,
             &cwd,
         );
         if result.candidates.is_empty() {
@@ -463,6 +533,7 @@ impl App {
                 &self.input.text(),
                 self.input.cursor,
                 &snapshot.commands,
+                &snapshot.provider_keys,
                 &cwd,
             );
             if next.candidates.is_empty() {
@@ -516,6 +587,7 @@ impl App {
     }
 
     fn render(&mut self, frame: &mut Frame, snapshot: &UiSnapshot) {
+        self.sync_key_picker(snapshot);
         let area = frame.area();
         if area.width == 0 || area.height == 0 {
             return;
@@ -561,9 +633,15 @@ impl App {
         self.render_input(frame, input_area, snapshot);
 
         if snapshot.consent.is_none() && snapshot.secret_prompt.is_none() {
-            if let Some(menu) = self.completion.as_ref() {
-                self.render_completion(frame, area, input_area, menu);
+            if !snapshot.key_picker_open {
+                if let Some(menu) = self.completion.as_ref() {
+                    self.render_completion(frame, area, input_area, menu);
+                }
             }
+        }
+        if snapshot.consent.is_none() && snapshot.secret_prompt.is_none() && snapshot.key_picker_open
+        {
+            self.render_key_picker(frame, area, snapshot);
         }
         if let Some(card) = snapshot.consent.as_ref() {
             self.render_consent(frame, area, card);
@@ -878,6 +956,7 @@ impl App {
         for candidate in menu.candidates.iter().skip(start).take(visible) {
             let kind_color = match candidate.kind {
                 CompletionKind::Command => Color::Yellow,
+                CompletionKind::ProviderKey => Color::Magenta,
                 CompletionKind::Directory => Color::Cyan,
                 CompletionKind::File => Color::LightGreen,
             };
@@ -917,6 +996,128 @@ impl App {
         state.select(Some(menu.selected.saturating_sub(start)));
         frame.render_widget(Clear, popup);
         frame.render_stateful_widget(list, popup, &mut state);
+    }
+
+    fn render_key_picker(&self, frame: &mut Frame, screen: Rect, snapshot: &UiSnapshot) {
+        let keys = &snapshot.provider_keys;
+        let width = 72u16.min(screen.width.saturating_sub(4));
+        let desired_height = (keys.len().max(1) as u16).saturating_add(3);
+        let height = desired_height.min(screen.height.saturating_sub(2));
+        if width < 16 || height < 4 {
+            return;
+        }
+        let x = screen.x + (screen.width - width) / 2;
+        let y = screen.y + (screen.height - height) / 2;
+        let modal = Rect::new(x, y, width, height);
+        let block = Block::new()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Double)
+            .border_style(Style::default().fg(Color::Magenta))
+            .title(" Provider keys ")
+            .title_style(
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .style(Style::default().bg(Color::Rgb(18, 22, 30)));
+        let inner = block.inner(modal);
+        frame.render_widget(Clear, modal);
+        frame.render_widget(block, modal);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let hint_height = if inner.height >= 2 { 1 } else { 0 };
+        let list_height = inner.height.saturating_sub(hint_height);
+        let row_width = (inner.width as usize).saturating_sub(3);
+        let selected = if keys.is_empty() {
+            0
+        } else {
+            self.key_picker_selected.min(keys.len() - 1)
+        };
+        let mut items: Vec<ListItem> = Vec::new();
+        for info in keys {
+            let display_name = info.display_name.trim();
+            let label = if display_name.is_empty() {
+                "stored key"
+            } else {
+                display_name
+            };
+            let status = if info.configured { "set" } else { "missing" };
+            let mut spans: Vec<Span> = Vec::new();
+            let key_text = truncate_to_width(&info.key, row_width);
+            let used = str_width(&key_text);
+            spans.push(Span::styled(
+                key_text,
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            let mut remaining = row_width.saturating_sub(used);
+            if remaining >= 3 {
+                spans.push(Span::raw("  "));
+                remaining = remaining.saturating_sub(2);
+                let label_text = truncate_to_width(label, remaining);
+                let label_used = str_width(&label_text);
+                spans.push(Span::styled(
+                    label_text,
+                    Style::default().fg(Color::White),
+                ));
+                remaining = remaining.saturating_sub(label_used);
+            }
+            if remaining >= 3 {
+                spans.push(Span::raw("  "));
+                remaining = remaining.saturating_sub(2);
+                let status_text = truncate_to_width(&format!("[{status}]"), remaining);
+                let status_color = if info.configured {
+                    Color::LightGreen
+                } else {
+                    Color::Yellow
+                };
+                spans.push(Span::styled(
+                    status_text,
+                    Style::default().fg(status_color),
+                ));
+            }
+            items.push(ListItem::new(Line::from(spans)));
+        }
+        if items.is_empty() {
+            items.push(ListItem::new(Line::from(Span::styled(
+                truncate_to_width("No provider keys available.", row_width),
+                Style::default().fg(Color::DarkGray),
+            ))));
+        }
+        let list = List::new(items)
+            .highlight_style(
+                Style::default()
+                    .bg(Color::Rgb(38, 74, 96))
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("▶ ");
+        let mut state = ListState::default();
+        if !keys.is_empty() {
+            state.select(Some(selected));
+        }
+        frame.render_stateful_widget(
+            list,
+            Rect::new(inner.x, inner.y, inner.width, list_height),
+            &mut state,
+        );
+        if hint_height > 0 {
+            let hint = truncate_to_width(
+                "↑/↓ select · Enter open key prompt · Esc cancel",
+                inner.width as usize,
+            );
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    hint,
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ))),
+                Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+            );
+        }
     }
 
     fn render_secret_prompt(&self, frame: &mut Frame, screen: Rect, prompt: &UiSecretPrompt) {
@@ -1345,6 +1546,8 @@ mod tests {
             }],
             consent: None,
             secret_prompt: None,
+            provider_keys: Vec::new(),
+            key_picker_open: false,
             transcript: vec![microchat_sdk::UiTranscriptEntry::new(
                 UiTranscriptKind::Info,
                 "Microchat ready. Type /help for commands.",
@@ -1418,5 +1621,111 @@ mod tests {
         assert_eq!(action.text, "synthetic-secret");
         assert!(app.history.is_empty());
         assert!(app.input.text().is_empty());
+    }
+
+    fn picker_snapshot() -> UiSnapshot {
+        UiSnapshot {
+            plugins_dir: "plugins".into(),
+            data_dir: "microchat-data".into(),
+            session_id: 1,
+            commands: Vec::new(),
+            files: Vec::new(),
+            invalid_files: Vec::new(),
+            active_without_file: Vec::new(),
+            logs: Vec::new(),
+            consent: None,
+            secret_prompt: None,
+            provider_keys: vec![
+                UiProviderKeyInfo {
+                    key: "anthropic".into(),
+                    provider_id: "anthropic".into(),
+                    display_name: "Anthropic".into(),
+                    configured: true,
+                },
+                UiProviderKeyInfo {
+                    key: "openrouter".into(),
+                    provider_id: "openrouter".into(),
+                    display_name: String::new(),
+                    configured: false,
+                },
+            ],
+            key_picker_open: true,
+            transcript: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn key_picker_navigates_selects_and_cancels() {
+        let mut snapshot = picker_snapshot();
+        let mut app = App::new();
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+
+        assert_eq!(app.handle_key(down, &snapshot), None);
+        assert_eq!(app.key_picker_selected, 1);
+        assert_eq!(app.handle_key(down, &snapshot), None);
+        assert_eq!(app.key_picker_selected, 0);
+        assert_eq!(app.handle_key(up, &snapshot), None);
+        assert_eq!(app.key_picker_selected, 1);
+
+        let action = app.handle_key(enter, &snapshot).expect("enter action");
+        assert_eq!(action, UiAction::submit("/key openrouter"));
+
+        let action = app.handle_key(esc, &snapshot).expect("esc action");
+        assert_eq!(action, UiAction::submit(""));
+
+        let char_key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        assert_eq!(app.handle_key(char_key, &snapshot), None);
+        assert!(app.input.text().is_empty());
+        assert_eq!(app.key_picker_selected, 1);
+
+        snapshot.provider_keys.truncate(1);
+        app.sync_key_picker(&snapshot);
+        assert_eq!(app.key_picker_selected, 0);
+
+        snapshot.key_picker_open = false;
+        app.sync_key_picker(&snapshot);
+        assert!(!app.key_picker_was_open);
+        snapshot.key_picker_open = true;
+        app.sync_key_picker(&snapshot);
+        assert_eq!(app.key_picker_selected, 0);
+    }
+
+    #[test]
+    fn renders_key_picker_without_panicking_and_respects_modal_precedence() {
+        let mut snapshot = picker_snapshot();
+        let mut app = App::new();
+        app.completion = Some(CompletionMenu {
+            token_start: 0,
+            token_end: 5,
+            candidates: vec![CompletionCandidate {
+                replacement: "anthropic".into(),
+                display: "anthropic".into(),
+                description: "Anthropic — key set".into(),
+                kind: CompletionKind::ProviderKey,
+            }],
+            selected: 0,
+        });
+        for (width, height) in [(100, 24), (30, 8), (16, 6)] {
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                .expect("test terminal");
+            terminal
+                .draw(|frame| app.render(frame, &snapshot))
+                .unwrap();
+        }
+        assert!(app.completion.is_none());
+
+        snapshot.secret_prompt = Some(UiSecretPrompt {
+            key: "demo".into(),
+            label: "API key for demo".into(),
+        });
+        app.sync_consent(&snapshot);
+        app.input.set_text("secret");
+        let action = app
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &snapshot)
+            .expect("secret submit");
+        assert_eq!(action, UiAction::submit("secret"));
     }
 }

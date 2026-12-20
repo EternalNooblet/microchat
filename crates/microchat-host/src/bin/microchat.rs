@@ -21,6 +21,8 @@ enum Key {
     Char(char),
     Backspace,
     Tab,
+    Up,
+    Down,
     Enter,
     Escape,
     CtrlC,
@@ -79,6 +81,8 @@ struct LineEditor {
     completion_open: bool,
     confirm_exit: bool,
     drawn_extra: usize,
+    picker_selected: usize,
+    picker_was_open: bool,
 }
 
 impl LineEditor {
@@ -88,14 +92,19 @@ impl LineEditor {
             completion_open: false,
             confirm_exit: false,
             drawn_extra: 0,
+            picker_selected: 0,
+            picker_was_open: false,
         }
     }
 
-    fn extra_lines(&self, modal_active: bool) -> Vec<String> {
+    fn extra_lines(&self, modal_active: bool, picker_lines: &[String]) -> Vec<String> {
         if self.confirm_exit {
             return vec![
                 "  Exit microchat? Press Ctrl-C or Ctrl-D again to exit, Esc to cancel.".to_string(),
             ];
+        }
+        if !picker_lines.is_empty() {
+            return picker_lines.to_vec();
         }
         if modal_active || !self.completion_open {
             return Vec::new();
@@ -121,13 +130,13 @@ impl LineEditor {
         self.drawn_extra = 0;
     }
 
-    fn redraw(&mut self, prompt: &str, modal_active: bool, masked: bool) {
+    fn redraw(&mut self, prompt: &str, modal_active: bool, masked: bool, picker_lines: &[String]) {
         let shown: String = if masked {
             "*".repeat(self.buffer.chars().count())
         } else {
             self.buffer.clone()
         };
-        let extras = self.extra_lines(modal_active);
+        let extras = self.extra_lines(modal_active, picker_lines);
         let mut out = String::from("\r");
         if self.drawn_extra > 0 {
             out.push_str(&format!("\x1b[{}A", self.drawn_extra));
@@ -236,9 +245,40 @@ fn prompt_for(shell: &ShellSession) -> (String, bool, bool) {
     }
 }
 
+fn key_picker_lines(shell: &ShellSession, selected: usize) -> Vec<String> {
+    if !shell.key_picker_open() {
+        return Vec::new();
+    }
+    let keys = shell.provider_keys();
+    let mut lines = vec![
+        "  Select an API key (Up/Down then Enter, Esc to cancel):".to_string(),
+    ];
+    for (index, info) in keys.iter().enumerate() {
+        let marker = if index == selected { "▶" } else { " " };
+        let label = if info.display_name.is_empty() {
+            info.key.clone()
+        } else {
+            format!("{} ({})", info.key, info.display_name)
+        };
+        let status = if info.configured { "set" } else { "missing" };
+        lines.push(format!("  {marker} {label} — {status}"));
+    }
+    lines
+}
+
 fn redraw_prompt(editor: &mut LineEditor, shell: &ShellSession) {
+    let picker_open = shell.key_picker_open();
+    if picker_open != editor.picker_was_open {
+        editor.picker_selected = 0;
+        editor.picker_was_open = picker_open;
+    }
+    let len = shell.provider_keys().len();
+    if len > 0 {
+        editor.picker_selected = editor.picker_selected.min(len - 1);
+    }
+    let picker_lines = key_picker_lines(shell, editor.picker_selected);
     let (prompt, modal_active, masked) = prompt_for(shell);
-    editor.redraw(&prompt, modal_active, masked);
+    editor.redraw(&prompt, modal_active, masked, &picker_lines);
 }
 
 fn render_pipe_prompt(shell: &ShellSession) {
@@ -293,6 +333,30 @@ fn handle_cli_fs_event(
         editor.completion_open = false;
         redraw_prompt(editor, shell);
     }
+}
+
+fn submit_cli_line(shell: &mut ShellSession, editor: &mut LineEditor, line: &str) -> bool {
+    editor.clear_block();
+    let before = card_key(shell);
+    let before_secret = shell.secret_prompt().map(|prompt| prompt.key.clone());
+    let response = shell.submit_line(line);
+    print_entries_interactive(&response.messages);
+    if response.exit {
+        return true;
+    }
+    let after = card_key(shell);
+    let after_secret = shell.secret_prompt().map(|prompt| prompt.key.clone());
+    if before != after {
+        if let Some(card) = shell.current_consent() {
+            print_consent_card_interactive(card);
+            editor.reset_for_prompt_change();
+        }
+    }
+    if before_secret != after_secret {
+        editor.reset_for_prompt_change();
+    }
+    redraw_prompt(editor, shell);
+    false
 }
 
 fn run_interactive_cli(
@@ -366,6 +430,8 @@ fn run_interactive_cli(
                     }
                     crossterm::event::KeyCode::Esc => Key::Escape,
                     crossterm::event::KeyCode::Tab => Key::Tab,
+                    crossterm::event::KeyCode::Up => Key::Up,
+                    crossterm::event::KeyCode::Down => Key::Down,
                     crossterm::event::KeyCode::Enter => Key::Enter,
                     crossterm::event::KeyCode::Backspace => Key::Backspace,
                     crossterm::event::KeyCode::Char(ch) => Key::Char(ch),
@@ -393,6 +459,44 @@ fn run_interactive_cli(
             }
             continue;
         }
+        let picker_open = shell.key_picker_open() && !modal_active;
+        if picker_open {
+            match key {
+                Key::CtrlC | Key::CtrlD => {
+                    editor.completion_open = false;
+                    editor.confirm_exit = true;
+                    redraw_prompt(&mut editor, shell);
+                }
+                Key::Escape => {
+                    shell.cancel_key_picker();
+                    redraw_prompt(&mut editor, shell);
+                }
+                Key::Up => {
+                    editor.picker_selected = editor.picker_selected.saturating_sub(1);
+                    redraw_prompt(&mut editor, shell);
+                }
+                Key::Down => {
+                    let len = shell.provider_keys().len();
+                    if len > 0 && editor.picker_selected + 1 < len {
+                        editor.picker_selected += 1;
+                    }
+                    redraw_prompt(&mut editor, shell);
+                }
+                Key::Enter => {
+                    if let Some(info) = shell
+                        .provider_keys()
+                        .get(editor.picker_selected)
+                        .cloned()
+                    {
+                        let line = format!("/key {}", info.key);
+                        if submit_cli_line(shell, &mut editor, &line) {
+                            break 'main;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
         match key {
             Key::CtrlC | Key::CtrlD => {
                 editor.completion_open = false;
@@ -423,26 +527,9 @@ fn run_interactive_cli(
             }
             Key::Enter => {
                 let line = editor.take_buffer();
-                editor.clear_block();
-                let before = card_key(shell);
-                let before_secret = shell.secret_prompt().map(|prompt| prompt.key.clone());
-                let response = shell.submit_line(&line);
-                print_entries_interactive(&response.messages);
-                if response.exit {
+                if submit_cli_line(shell, &mut editor, &line) {
                     break 'main;
                 }
-                let after = card_key(shell);
-                let after_secret = shell.secret_prompt().map(|prompt| prompt.key.clone());
-                if before != after {
-                    if let Some(card) = shell.current_consent() {
-                        print_consent_card_interactive(card);
-                        editor.reset_for_prompt_change();
-                    }
-                }
-                if before_secret != after_secret {
-                    editor.reset_for_prompt_change();
-                }
-                redraw_prompt(&mut editor, shell);
             }
             Key::Backspace => {
                 if !editor.buffer.is_empty() {
@@ -460,6 +547,8 @@ fn run_interactive_cli(
                 }
                 redraw_prompt(&mut editor, shell);
             }
+            Key::Up | Key::Down => {}
+        }
         }
         if allow_tui && active_ui_plugin(manager).is_some() {
             editor.clear_block();

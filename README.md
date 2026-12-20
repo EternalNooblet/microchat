@@ -74,9 +74,8 @@ Pushes without a releasable commit publish nothing. Otherwise CI bumps the share
 
 Approve `microchat.microproviders` and any provider plugins you want. Individual provider plugins provide `llm.provider` and request no host permissions; they only work through the approved and enabled `microproviders` plugin. API keys are set through the TUI/CLI prompt and stored in `<data-dir>/secrets`:
 
-- `/key opencode-go` then enter your OpenCode Console API key (`oc_sk_...`).
-- `/key commandcode-goat` then enter your CommandCode API key.
-- `/keys` lists configured key names without values.
+- `/key <name>` then enter your API key with hidden input. Completion offers provider key names, and provider ids resolve to their key name (for example `/key opencode-go`).
+- `/keys` opens a selectable list of provider keys that can be set or changed, with `set`/`missing` status; choosing one starts `/key <name>`.
 - `/providers` lists active providers and whether their key is set.
 - `/provider <id>` selects a provider; `/model <id>` overrides its default model. Defaults are `opencode-go` → `deepseek-v4.1-flash` and `commandcode-goat` → `deepseek/deepseek-v4.1-flash`.
 

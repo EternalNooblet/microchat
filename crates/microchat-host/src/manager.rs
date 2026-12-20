@@ -2,19 +2,21 @@
 //! hot load/update, draining, disable/delete, and capability routing.
 
 use microchat_api::{
-    parse_metadata, ABI_VERSION, CAP_CHAT_MESSAGE, CAP_LLM_PROVIDER, METHOD_CHAT_SEND, Message,
-    PluginMetadata, Role, Session,
+    decode_provider, parse_metadata, ProviderManifest, ABI_VERSION, CAP_CHAT_MESSAGE,
+    CAP_LLM_PROVIDER, METHOD_CHAT_SEND, METHOD_PROVIDER_INFO, Message, PluginMetadata, Role,
+    Session,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::instance::{InstanceInfo, InvokeError, LogEntry, PluginInstance};
-use crate::provider_broker::ProviderRegistry;
+use crate::provider_broker::{ProviderBroker, ProviderRegistry};
 use crate::runtime::{DefaultHostRuntime, HostRuntime};
 use crate::sha256::sha256_hex;
 use crate::state::{Decision, PersistedState};
@@ -122,6 +124,13 @@ pub enum SourceStatus {
     Present,
     Missing,
     Replaced,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderKeyInfo {
+    pub secret_key: String,
+    pub provider_id: String,
+    pub display_name: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1025,6 +1034,39 @@ impl Manager {
                 }
             })
             .collect()
+    }
+
+    /// Lists secret key names declared by active provider plugins. Key values
+    /// are never read here; callers pair this with the secret store listing.
+    pub fn provider_keys(&self) -> Vec<ProviderKeyInfo> {
+        let broker = self.provider_broker.clone();
+        let cancel = AtomicBool::new(false);
+        let Ok(entries) = broker.list() else {
+            return Vec::new();
+        };
+        let mut keys = Vec::new();
+        for entry in entries {
+            let Ok(bytes) = broker.call(&entry.identity, METHOD_PROVIDER_INFO, &[], &cancel) else {
+                continue;
+            };
+            let Ok(manifest) = decode_provider::<ProviderManifest>(&bytes) else {
+                continue;
+            };
+            if manifest.secret_key.is_empty()
+                || keys
+                    .iter()
+                    .any(|key: &ProviderKeyInfo| key.secret_key == manifest.secret_key)
+            {
+                continue;
+            }
+            keys.push(ProviderKeyInfo {
+                secret_key: manifest.secret_key,
+                provider_id: manifest.id,
+                display_name: manifest.display_name,
+            });
+        }
+        keys.sort_by(|a, b| a.secret_key.cmp(&b.secret_key));
+        keys
     }
 
     pub fn chat_send(&self, message: &str) -> Vec<RouteResult> {

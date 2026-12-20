@@ -77,7 +77,7 @@ The HTTP capability supports both `http://` and `https://`. The legacy forms `[m
 
 `microproviders` is the sole chat-facing provider plugin (`chat.message`). It requests `PERM_HTTP`, `PERM_SECRETS`, and `PERM_PROVIDERS`. Provider plugins provide `CAP_LLM_PROVIDER` and use the shared provider protocol in `microchat-api`: `info` returns a manifest (id, display name, secret key name, default model), `build_request` turns normalized messages/model/conversation id into an HTTP request with a `{{api_key}}` placeholder in header values or URL, and `parse_response` turns the structured HTTP result into normalized content or an error. The common layer substitutes the stored secret, sets a `microchat/<version> (provider <id>)` User-Agent, performs retries/transport, and keeps per-session conversation history and stable session IDs. The host broker exposes `[list]` and `[call, identity, method, payload]` through `HOST_CAP_PROVIDER` only to plugins declaring `PERM_PROVIDERS`, and only reaches active plugins declaring `CAP_LLM_PROVIDER`.
 
-Provider API keys are entered with `/key <name>` (hidden input in the TUI/interactive CLI) into `<data-dir>/secrets`; `/keys` lists configured key names without values. `/providers`, `/provider <id>`, and `/model <id>` send control payloads to chat plugins via `METHOD_CHAT_CONTROL`, which `microproviders` handles.
+Provider API keys are entered with `/key <name>` (hidden input in the TUI/interactive CLI) into `<data-dir>/secrets`; `/keys` opens a selectable list of provider keys with set/missing status (values are never shown). `/providers`, `/provider <id>`, and `/model <id>` send control payloads to chat plugins via `METHOD_CHAT_CONTROL`, which `microproviders` handles.
 
 ## Loading and consent
 
