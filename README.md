@@ -2,6 +2,8 @@
 
 Native Rust AI harness with in-process native plugins. The `microchat` host binary is the only OS process; plugins are Rust `cdylib` libraries loaded and unloaded with `dlopen`/`dlclose`.
 
+![microtui running in the Microchat terminal interface](docs/images/microtui.png)
+
 ## Build and test
 
 ```sh
@@ -11,14 +13,14 @@ cargo test --workspace
 
 ## Run
 
-Build the sample plugins, copy them into a plugins directory, then start the host:
+Build the sample plugins, copy them into the default plugins directory, then start the host with the default directories:
 
 ```sh
-mkdir -p plugins
+cargo build --workspace
 cp target/debug/libmicrochat_echo_chat.so plugins/
 cp target/debug/libmicrochat_assistant_chat.so plugins/
 cp target/debug/libmicrochat_microtui.so plugins/
-cargo run -p microchat-host --bin microchat -- --plugins-dir plugins --data-dir microchat-data
+cargo run -p microchat-host --bin microchat
 ```
 
 Arguments:
