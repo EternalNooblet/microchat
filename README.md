@@ -2,7 +2,7 @@
 
 Native Rust AI harness with in-process native plugins. The `microchat` host binary is the only OS process; plugins are Rust `cdylib` libraries loaded and unloaded with `dlopen`/`dlclose`.
 
-![microtui running in the Microchat terminal interface](docs/images/microtui.png)
+![microtui running in the Microchat terminal interface](docs/images/microtui-screenshot.png)
 
 ## Build and test
 
