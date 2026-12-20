@@ -43,8 +43,4 @@ The CLI provides a plain prompt with slash commands (`/help` lists them), backgr
 
 ## Writing a plugin
 
-Implement `microchat_sdk::Plugin` and invoke `microchat_sdk::export_plugin!`, building the crate as a `cdylib`.
-
-Chat plugins provide `CAP_CHAT_MESSAGE`. UI plugins provide `CAP_UI_SHELL` and handle `METHOD_UI_TICK` by decoding the host's `UiSnapshot`, rendering input, and returning a `UiAction`. The host owns command execution, consent, and plugin state.
-
-Plugin metadata lives in the `.microchat.meta` section. Approval/denial decisions (by content hash) and enabled state are stored in `<data-dir>/state.tsv`.
+See [docs/writing-plugins.md](docs/writing-plugins.md).
