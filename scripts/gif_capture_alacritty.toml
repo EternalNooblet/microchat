@@ -1,0 +1,44 @@
+[window]
+dimensions = { columns = 120, lines = 31 }
+padding = { x = 0, y = 0 }
+decorations = "None"
+dynamic_padding = false
+title = "Microchat"
+
+[scrolling]
+history = 0
+
+[font]
+size = 10.0
+normal = { family = "Liberation Mono", style = "Regular" }
+bold = { family = "Liberation Mono", style = "Bold" }
+italic = { family = "Liberation Mono", style = "Italic" }
+bold_italic = { family = "Liberation Mono", style = "Bold Italic" }
+
+[font.offset]
+x = 0
+y = 0
+
+[colors]
+primary = { background = "#10141c", foreground = "#d7dee8" }
+cursor = { text = "#10141c", cursor = "#e6edf3" }
+
+[colors.normal]
+black = "#12161e"
+red = "#e06c75"
+green = "#98c379"
+yellow = "#e5c07b"
+blue = "#61afef"
+magenta = "#c678dd"
+cyan = "#56b6c2"
+white = "#c8d0d8"
+
+[colors.bright]
+black = "#6b7280"
+red = "#ff7b86"
+green = "#a6d189"
+yellow = "#f0d58c"
+blue = "#7cc0ff"
+magenta = "#d79bea"
+cyan = "#7edce8"
+white = "#ffffff"
